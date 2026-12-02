@@ -54,6 +54,20 @@ def _export_active(x: ti.template(), v: ti.template(), pid: ti.template(),
         out[i, 7] = ti.cast(mat[i], ti.f32)
 
 
+@ti.kernel
+def _write_static_rows(x: ti.template(),
+                       rows: ti.types.ndarray(dtype=ti.i32, ndim=1),
+                       pos: ti.types.ndarray(dtype=ti.f32, ndim=2)):
+    """把指定引擎行（当前排序下的行号）的粒子位置改成局部坐标 pos。
+
+    供"落沙沉降"移动用户投放的静止固体边界粒子用。静态固体每帧由
+    _export_static 导出 pid→row 映射，调用方据此解析行号；粒子数据随
+    counting_sort 一起搬行，所以写入的 x 会跟着粒子走，不会错位。
+    """
+    for k in range(rows.shape[0]):
+        x[rows[k]] = ti.Vector([pos[k, 0], pos[k, 1], pos[k, 2]])
+
+
 # Taichi 运行期只能初始化一次（同一进程内换 arch 需要重启）。
 _taichi_arch = None
 _cuda_bound_threads = set()
@@ -192,7 +206,7 @@ def _build_scene() -> dict:
             "numberOfStepsPerRenderUpdate": 1,
             "density0": 1000.0,
             "simulationMethod": 4,  # DFSPH
-            "gravitation": [0.0, -9.81, 0.0],
+            "gravitation": [0.0, -float(CONFIG.GRAVITY), 0.0],
             "timeStepSize": float(CONFIG.DEFAULT_TIME_STEP),
             "boundaryHandlingMethod": 0,
             "boundaryPadding": d,
@@ -216,6 +230,11 @@ class TaichiMeshSystem:
     """Taichi DFSPH 后端。接口与 MeshSystem 一致，可直接替换。"""
 
     FLUID_OBJECT_ID = 100
+    # 用户投放的静止固体（沉淀/药片/金属块）。material=material_solid(0)、
+    # is_dynamic=0，DFSPH 走 Akinci2012 边界分支：水绕流而不推开它。
+    # 与 61936 个容器墙粒子区分靠 _static_pid_mask（按稳定 pid 记录），
+    # 因为两者材质码相同。
+    STATIC_OBJECT_ID = 101
 
     def __init__(self, arch: str = None):
         arch = CONFIG.TAICHI_ARCH if arch is None else arch
@@ -254,10 +273,26 @@ class TaichiMeshSystem:
         self.particle_types = np.ones(CONFIG.MAX_PARTICLES, dtype=np.int32)
         self.particle_ids = np.zeros(CONFIG.MAX_PARTICLES, dtype=np.int64)
 
+        # 用户投放的静止固体粒子（不含容器墙）。位置/颜色由 GUI 单独渲染，
+        # 不进入 particle_positions —— 那条通道的契约是"只有流体"。
+        self.static_particle_positions = np.zeros(
+            (CONFIG.MAX_PARTICLES, 3), dtype=np.float32)
+        self.static_particle_ids = np.zeros(CONFIG.MAX_PARTICLES, dtype=np.int64)
+        # 静止固体每行在引擎里的真实行号（当前排序下）。落沙沉降按 pid 找行、
+        # 再写 x —— pid 稳定但行号每帧被 counting_sort 打乱，不能直接当行号用。
+        self.static_particle_rows = np.zeros(CONFIG.MAX_PARTICLES, dtype=np.int64)
+        self.static_particle_count = 0
+        self._static_count = 0
+        # 上一次导出建立的 pid→row 映射（仅静止固体，规模很小）。落沙移动在
+        # 本帧 sync 之后用到它，下一次 step 的 sort 之前一直有效。
+        self._static_row_by_pid: dict = {}
+
         # 拉取内核输出用的设备缓冲（按活跃行数重建，见 _ensure_dev_buffers）
         # 化学流体类型按稳定 id 存：sort 会搬行，不会搬 id
         cap = int(self.ps.particle_max_num)
         self._fluid_type_by_id = np.zeros(cap, dtype=np.int32)
+        # 墙粒子与用户静止固体材质码相同（都是 material_solid），用 pid 掩码区分
+        self._static_pid_mask = np.zeros(cap, dtype=bool)
         self._dev = None
         self._dev_n = -1
 
@@ -318,6 +353,15 @@ class TaichiMeshSystem:
             'enable_simd': True,
         }
 
+        # 预热"按行写位置"内核：必须在本类构造时（主线程、ti.init 之后）
+        # 用真实参数触发首次编译，否则落沙沉降会在 worker 线程里首次编译，
+        # 踩 TaichiLLVMContext::add_struct_module 的线程断言（见模块头注释）。
+        # 目标行选一个当前未被占用的尾槽，写入零向量无副作用（该槽首次被
+        # add_particle 使用时会被完整重写）。
+        _warm_row = np.array([int(self.ps.particle_max_num) - 1], dtype=np.int32)
+        _write_static_rows(self.ps.x, _warm_row,
+                           np.zeros((1, 3), dtype=np.float32))
+
         self.sync_particle_data()
 
     # ------------------------------------------------------------------
@@ -328,8 +372,8 @@ class TaichiMeshSystem:
         _bind_cuda_context_per_thread(self.arch)
 
     def capacity(self) -> int:
-        """流体粒子容量（不含边界粒子）。"""
-        return self._capacity
+        """流体粒子容量（不含边界粒子，也不含已投放的静止固体）。"""
+        return self._capacity - self._static_count
 
     def add_particles(self, positions: np.ndarray, fluid_type: int = 1) -> List[int]:
         """添加流体粒子并返回它们的稳定 id。
@@ -349,10 +393,10 @@ class TaichiMeshSystem:
 
         n_new = int(pos_world.shape[0])
         active = int(self.ps.fluid_particle_num)
-        if active + n_new > self._capacity:
+        if active + n_new > self.capacity():
             raise RuntimeError(
-                f"求解器数组空间不足：要加 {n_new} 个，只剩 {self._capacity - active} "
-                f"(活跃={active}, 容量={self._capacity})。"
+                f"求解器数组空间不足：要加 {n_new} 个，只剩 {self.capacity() - active} "
+                f"(活跃={active}, 容量={self.capacity()}, 静止固体={self._static_count})。"
                 "（决策 D4：不静默截断——调用方会按'请求的个数'去播种化学。）")
 
         first = int(self.ps.particle_num[None])
@@ -377,6 +421,99 @@ class TaichiMeshSystem:
         self._fluid_type_by_id[first:first + n_new] = int(fluid_type)
         self.sync_particle_data()
         return new_ids
+
+    def add_static_particles(self, positions: np.ndarray,
+                             color=(150, 150, 150)) -> List[int]:
+        """投放一批静止固体粒子（material_solid + is_dynamic=0）。
+
+        物理语义：DFSPH 把 material_solid 且 !is_dynamic 的粒子当 Akinci2012
+        边界（见 particle_system.is_static_rigid_body / DFSPH.py），所以水会
+        绕流；它们自身不动（无体力、无平流）。
+
+        与容器墙的区别只靠 pid 掩码，不走材质码 —— 改材质码会让 DFSPH 把
+        它们当成流体参与压力求解，那是错的。
+        """
+        if positions is None or len(positions) == 0:
+            raise RuntimeError("add_static_particles: 没有任何位置可添加")
+        self._bind_ctx()
+
+        pos_world = np.asarray(positions, dtype=np.float32)
+        if pos_world.ndim != 2 or pos_world.shape[1] != 3:
+            raise RuntimeError(f"位置数组形状非法: {pos_world.shape}")
+        if not np.isfinite(pos_world).all():
+            raise RuntimeError("add_static_particles: 位置包含 NaN/Inf")
+
+        n_new = int(pos_world.shape[0])
+        active = int(self.ps.fluid_particle_num)
+        if active + self._static_count + n_new > self._capacity:
+            raise RuntimeError(
+                f"求解器数组空间不足：要加 {n_new} 个静止固体，只剩 "
+                f"{self._capacity - active - self._static_count}"
+                f"(流体={active}, 静止固体={self._static_count}, "
+                f"总容量={self._capacity})")
+
+        first = int(self.ps.particle_num[None])
+        if first + n_new > int(self.ps.particle_max_num):
+            raise RuntimeError(
+                f"引擎粒子数组越界：现有总量 {first} + 新增 {n_new} > "
+                f"{self.ps.particle_max_num}")
+
+        pos_local = pos_world - CONFIG.BOUNDARY_MIN.astype(np.float32)
+        zeros_v = np.zeros_like(pos_local)
+        density = np.full(n_new, 1000.0, dtype=np.float32)
+        pressure = np.zeros(n_new, dtype=np.float32)
+        material = np.full(n_new, self.ps.material_solid, dtype=np.int32)
+        is_dynamic = np.zeros(n_new, dtype=np.int32)
+        color_arr = np.tile(
+            np.asarray(color, dtype=np.int32).reshape(1, 3), (n_new, 1))
+
+        self.ps.add_particles(
+            self.STATIC_OBJECT_ID, n_new, pos_local, zeros_v, density, pressure,
+            material, is_dynamic, color_arr)
+
+        new_ids = list(range(first, first + n_new))
+        start = self.static_particle_count
+        self.static_particle_positions[start:start + n_new] = pos_world
+        self.static_particle_ids[start:start + n_new] = new_ids
+        self.static_particle_count += n_new
+        self._static_pid_mask[first:first + n_new] = True
+        self._static_count += n_new
+        return new_ids
+
+    def move_static_particles(self, pid_to_world: dict) -> int:
+        """把一批静止固体（按稳定 id）移动到新的世界坐标，返回移动个数。
+
+        这是"落沙沉降"的物理落地：颗粒在 worker 里算好新位置后，这里把对应
+        的 Akinci2012 边界粒子真实搬过去，水下一步就会按新位置绕流。
+
+        约束与安全点：
+          - pid→行号映射来自**本帧** sync 建立的 _static_row_by_pid；调用方
+            必须在 coupled_sim.step()（内含 sync）之后、下一帧 sort 之前调用。
+          - 静止固体的 m_V 恒为 m_V0（运行时投放，不参与 compute_static/
+            moving_boundary_volume 的预算），移动它们不会让边界体积失效。
+          - 只改 x，不动 x_0 / v：静态刚体不参与积分与 solve_rigid_body，
+            这些字段对它们无意义。
+        """
+        if not pid_to_world:
+            return 0
+        if not self._static_row_by_pid:
+            raise RuntimeError(
+                "move_static_particles: 尚无 pid→行号 映射，必须先 sync_particle_data()")
+        self._bind_ctx()
+        n = len(pid_to_world)
+        rows = np.empty(n, dtype=np.int32)
+        world = np.empty((n, 3), dtype=np.float32)
+        for k, (pid, wp) in enumerate(pid_to_world.items()):
+            row = self._static_row_by_pid.get(int(pid))
+            if row is None:
+                raise RuntimeError(
+                    f"move_static_particles: 静止固体 stable id {pid} 不在本帧"
+                    "导出集合中（身份表可能已被破坏）。")
+            rows[k] = int(row)
+            world[k] = np.asarray(wp, dtype=np.float32)
+        local = world - CONFIG.BOUNDARY_MIN.astype(np.float32)
+        _write_static_rows(self.ps.x, rows, local)
+        return n
 
     # ------------------------------------------------------------------
     # 物理步
@@ -526,6 +663,8 @@ class TaichiMeshSystem:
         n_total = int(self.ps.particle_num[None])
         if n_total <= 0:
             self.current_particle_num = 0
+            self.static_particle_count = 0
+            self._static_row_by_pid = {}
             return
 
         self._ensure_dev_buffers(n_total)
@@ -548,6 +687,7 @@ class TaichiMeshSystem:
                 "边界粒子不允许进入渲染（见 TaichiMeshSystem.sync_particle_data 注释）。")
         self.current_particle_num = k
         if k == 0:
+            self._export_static(pos_np, pid_np, mat_np)
             return
 
         self.particle_positions[:k] = (
@@ -556,6 +696,37 @@ class TaichiMeshSystem:
         ids = pid_np[mask]
         self.particle_ids[:k] = ids
         self.particle_types[:k] = self._fluid_type_by_id[ids]
+        self._export_static(pos_np, pid_np, mat_np)
+
+    def _export_static(self, pos_np: np.ndarray, pid_np: np.ndarray,
+                       mat_np: np.ndarray) -> None:
+        """把"用户投放的静止固体"压紧到 static_particle_* （墙粒子不导出）。
+
+        墙粒子与用户固体材质码相同，靠 _static_pid_mask 区分。仍走
+        smask 这一步是为了防御：若掩码指向的行材质不是 solid，说明身份
+        表被破坏，直接炸而不是把水粒子画成固体。
+
+        同时记录 pid→引擎行号，供 move_static_particles 在落沙沉降里按稳定
+        id 精确改写位置（行号会被每帧 counting_sort 打乱，pid 不会）。
+        """
+        smask = (mat_np == self.ps.material_solid) & self._static_pid_mask[pid_np]
+        k2 = int(smask.sum())
+        self._static_row_by_pid = {}
+        if k2 == 0:
+            self.static_particle_count = 0
+            return
+        if np.any(mat_np[smask] != self.ps.material_solid):
+            raise RuntimeError(
+                "静止固体导出一致性被破坏：掩码命中的行材质不是 solid。")
+        rows = np.flatnonzero(smask)
+        pids = pid_np[smask]
+        self.static_particle_count = k2
+        self.static_particle_positions[:k2] = (
+            pos_np[smask] + CONFIG.BOUNDARY_MIN.astype(np.float32))
+        self.static_particle_ids[:k2] = pids
+        self.static_particle_rows[:k2] = rows
+        self._static_row_by_pid = {
+            int(pid): int(row) for pid, row in zip(pids, rows)}
 
     # ------------------------------------------------------------------
     # 网格 / 统计（与 MeshSystem 同名，供旧 GUI 使用）

@@ -15,6 +15,7 @@ Unit Tests for Chemistry-Physics Coupling Module (coupled_simulation.py)
 
 import unittest
 from unittest.mock import MagicMock, patch, PropertyMock
+from types import MethodType, SimpleNamespace
 import numpy as np
 import sys
 import os
@@ -422,6 +423,64 @@ class TestConcentrationAggregation(unittest.TestCase):
         for cell_id in range(sim.chem_field.n_cells):
             if sim.chem_field.cell_counts[cell_id] == 0:
                 np.testing.assert_array_equal(cell_conc[cell_id], 0.0)
+
+
+class TestPhaseAssignmentLifecycle(unittest.TestCase):
+    def test_existing_phase_inventory_is_reapplied_after_mapping(self):
+        rm = _make_mock_rm(8, 2)
+        rm.GetConcentrations.return_value = [1.0] * 16
+        rm.GetSelectedOutputCount.return_value = 1
+        rm.GetSelectedOutputHeadings.return_value = ["Calcite"]
+        rm.GetSelectedOutputRowCount.return_value = 8
+        rm.GetSelectedOutputColumnCount.return_value = 1
+        selected = np.zeros((8, 1), dtype=np.float64)
+        selected[2, 0] = 0.999
+        rm.GetSelectedOutput.return_value = selected
+        events = []
+        rm.CreateMappingSWIG.side_effect = lambda mapping: events.append("mapping")
+        rm.InitialEquilibriumPhases2Module.side_effect = (
+            lambda assignment: events.append("phase") or 0)
+
+        sim = CoupledSimulation(phreeqc_rm=rm, chem_grid_dim=2)
+        sim.n_comps = 2
+        sim.comp_names = ["comp0", "comp1"]
+        sim._initial_equilibrium_conc = np.ones((8, 2), dtype=np.float64)
+        sim.pure_water_cells = np.ones(8, dtype=bool)
+        wet_cell = 2
+        sim._solid_phase_moles[wet_cell] = {"Calcite": 1.0}
+        sim._equilibrium_phase_assignment[wet_cell] = 101
+        concentrations = np.zeros((8, 2), dtype=np.float64)
+        concentrations[wet_cell] = 1.0
+        sim.chem_field.assign_particle(0, wet_cell)
+
+        sim._run_chemical_step(concentrations, 1.0)
+
+        self.assertLess(events.index("mapping"), events.index("phase"))
+        assignment = rm.InitialEquilibriumPhases2Module.call_args.args[0]
+        self.assertEqual(assignment[wet_cell], 101)
+        self.assertEqual(sum(idx >= 0 for idx in assignment), 1)
+        self.assertAlmostEqual(
+            sim._solid_phase_moles[wet_cell]["Calcite"], 0.999)
+
+    def test_relocation_moves_inventory_and_marks_both_cells(self):
+        rm = _make_mock_rm(8, 2)
+        sim = CoupledSimulation(phreeqc_rm=rm, chem_grid_dim=2)
+        sim._solid_phase_moles[0] = {"Calcite": 1.0}
+
+        sim.relocate_solid_inventory([("Calcite", 0, 2, 1.0)])
+
+        self.assertEqual(sim._solid_phase_moles[0], {})
+        self.assertEqual(sim._solid_phase_moles[2], {"Calcite": 1.0})
+        self.assertEqual(sim._pending_phase_cells, {0, 2})
+
+    def test_emptied_phase_is_not_resurrected(self):
+        rm = _make_mock_rm(8, 2)
+        sim = CoupledSimulation(phreeqc_rm=rm, chem_grid_dim=2)
+        sim._equilibrium_phase_assignment[0] = 101
+
+        sim._reapply_phase_assignments()
+
+        rm.InitialEquilibriumPhases2Module.assert_not_called()
 
 
 # ══════════════════════════════════════════════════════════════════════════
@@ -1427,6 +1486,459 @@ class TestParticlePhContract(unittest.TestCase):
         self.assertIsNone(sim.get_particle_ph(),
                           "行数对不上时必须返回 None（决策 D4），"
                           "不允许退回按显著单元数对齐的旧猜测")
+
+
+class TestInventoryAndConcentrationColoring(unittest.TestCase):
+    def _make_sim(self):
+        positions = np.array([
+            [-0.7, -0.7, -0.7],
+            [0.7, 0.7, 0.7],
+        ], dtype=np.float64)
+        concentrations = np.array([[110.68, 0.1], [110.68, 0.3]])
+        rm = _make_mock_rm(CHEM_GRID_DIM ** 3, 2)
+        sim = _make_coupled_sim_with_particles(
+            positions, n_comps=2, initial_solutions=concentrations, rm=rm)
+        sim.comp_names = ["H", "Cl"]
+        n_cells = sim.chem_field.n_cells
+        cells = sim._particle_cell_ids[sim._active_ids()]
+        water = np.full(n_cells, 99.0)
+        water[cells] = [0.5, 0.25]
+        species = np.full(n_cells, 7.0)
+        species[cells] = [0.05, 0.1]
+        selected = np.column_stack([
+            np.full(n_cells, 6.997), water, species])
+        rm.GetSelectedOutputCount.return_value = 1
+        rm.GetSelectedOutputHeadings.return_value = [
+            "pH", "mass_H2O", "m_Cl-(mol/kgw)"]
+        rm.GetSelectedOutputRowCount.return_value = n_cells
+        rm.GetSelectedOutputColumnCount.return_value = 3
+        rm.GetSelectedOutput.return_value = selected
+        return sim, rm, cells
+
+    def test_inventory_uses_water_mass_and_excludes_background(self):
+        sim, _rm, _cells = self._make_sim()
+        sim._solid_phase_moles[0] = {"Halite": 0.2}
+        sim._gas_comp_moles[0] = {"CO2(g)": 0.03}
+        inventory = sim.get_beaker_inventory()
+        self.assertAlmostEqual(inventory["water_mass_kg"], 0.75)
+        self.assertAlmostEqual(inventory["aqueous_components"]["Cl"], 0.125)
+        self.assertAlmostEqual(inventory["aqueous_species"]["Cl-"], 0.05)
+        self.assertAlmostEqual(inventory["solid_total_mol"], 0.2)
+        self.assertAlmostEqual(inventory["gas_total_mol"], 0.03)
+        self.assertEqual(inventory["occupied_cells"], 2)
+
+    def test_inventory_rejects_occupied_cell_without_water_mass(self):
+        sim, _rm, _cells = self._make_sim()
+        sim._chem_mapped_mask = np.zeros(sim.chem_field.n_cells, dtype=bool)
+        with self.assertRaisesRegex(RuntimeError, "缺少有效水质量"):
+            sim.get_beaker_inventory()
+
+    def test_amount_distribution_matches_inventory(self):
+        sim, _rm, cells = self._make_sim()
+        field = sim.get_2d_field("Cl", amount=True)
+        n = sim.chem_field.n_chem_cells_per_dim
+        self.assertEqual(field.shape, (n, n))
+        self.assertAlmostEqual(float(field.sum()), 0.125)
+        for cell, expected in zip(cells, (0.05, 0.075)):
+            ix = cell % n
+            iz = cell // (n * n)
+            self.assertAlmostEqual(float(field[iz, ix]), expected)
+
+    def test_particle_species_field_follows_engine_row_order(self):
+        sim, _rm, _cells = self._make_sim()
+        sim.mesh_system.particle_ids = np.array([1, 0], dtype=np.int64)
+        sim.mesh_system.particle_positions = sim.mesh_system.particle_positions[::-1].copy()
+        sim._update_particle_mapping()
+        ids = sim._active_ids()
+        cells = sim._particle_cell_ids[ids]
+        values = sim.get_particle_field("Cl-")
+        self.assertTrue(np.array_equal(values, np.array([0.1, 0.05])))
+
+    def test_concentration_colormap_handles_log_scale_and_missing_data(self):
+        from modular_mesh_system.renderer.opengl_renderer import OpenGLRenderer
+        renderer = OpenGLRenderer.__new__(OpenGLRenderer)
+        colors = renderer.convert_concentration_to_color(
+            np.array([1e-6, 1e-3, 1.0, np.nan, -1.0]), log_scale=True)
+        self.assertEqual(colors.shape, (5, 3))
+        self.assertTrue(np.isfinite(colors).all())
+        self.assertGreater(float(colors[2, 0]), float(colors[0, 0]))
+        self.assertTrue(np.allclose(colors[3], renderer.NO_DATA_RGB))
+        self.assertTrue(np.allclose(colors[4], renderer.NO_DATA_RGB))
+
+    def test_log_colormap_distinguishes_zero_from_single_positive_level(self):
+        from modular_mesh_system.renderer.opengl_renderer import OpenGLRenderer
+        renderer = OpenGLRenderer.__new__(OpenGLRenderer)
+        colors = renderer.convert_concentration_to_color(
+            np.array([0.0, 1e-3, 1e-3]), log_scale=True)
+        self.assertGreater(float(colors[1, 0]), float(colors[0, 0]))
+        self.assertTrue(np.allclose(colors[1], colors[2]))
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# 测试套件 13：物理单位标度
+# ══════════════════════════════════════════════════════════════════════════
+
+class TestPhysicalScale(unittest.TestCase):
+    def setUp(self):
+        from modular_mesh_system.utils.config import CONFIG
+        self.config = CONFIG
+
+    def test_beaker_and_particle_have_metric_sizes(self):
+        np.testing.assert_allclose(
+            self.config.CONTAINER_SIZE_METERS, [0.08, 0.12, 0.08])
+        self.assertAlmostEqual(self.config.PARTICLE_RADIUS, 0.01)
+        self.assertAlmostEqual(self.config.PARTICLE_RADIUS_METERS, 0.001)
+        self.assertAlmostEqual(
+            DEFAULT_PARTICLE_VOLUME,
+            self.config.PARTICLE_VOLUME_METERS)
+        self.assertAlmostEqual(
+            DEFAULT_PARTICLE_VOLUME,
+            0.8 * (2.0 * self.config.PARTICLE_RADIUS_METERS) ** 3)
+
+    def test_liquid_mass_to_particle_count_uses_metric_radius(self):
+        from coupled_chemistry_physics_gui import SimulationWorker
+        self.assertEqual(SimulationWorker._particle_count_for_mass(5.0, 1000.0), 781)
+        count_500g = SimulationWorker._particle_count_for_mass(500.0, 1000.0)
+        self.assertEqual(count_500g, 78125)
+        self.assertGreater(count_500g, SimulationWorker.SPAWN_MAX_COUNT)
+
+    def test_gravity_and_time_step_use_length_scale(self):
+        self.assertAlmostEqual(self.config.GRAVITY, 9.81 / 0.1)
+        self.assertAlmostEqual(
+            self.config.DEFAULT_TIME_STEP, 0.005 * np.sqrt(0.1))
+        self.assertAlmostEqual(
+            self.config.MAX_TIME_STEP, 0.02 * np.sqrt(0.1))
+
+    def test_taichi_scene_receives_converted_gravity(self):
+        from modular_mesh_system.core.taichi_mesh_system import _build_scene
+        scene = _build_scene()["Configuration"]
+        self.assertAlmostEqual(scene["gravitation"][1], -98.1)
+        self.assertAlmostEqual(
+            scene["timeStepSize"], self.config.DEFAULT_TIME_STEP)
+
+
+class TestFallingSolidsAndBubbles(unittest.TestCase):
+    def _make_bubble_host(self, bubbles=None, inventories=None):
+        from coupled_chemistry_physics_gui import SimulationWorker
+
+        inventories = {} if inventories is None else inventories
+        positions = np.zeros((4, 3), dtype=np.float32)
+        positions[:, 1] = [0.1, 0.2, 0.3, 0.5]
+        mesh = SimpleNamespace(
+            current_particle_num=4,
+            particle_positions=positions,
+            boundary_min=np.array([-0.4, 0.0, -0.4]),
+            boundary_max=np.array([0.4, 1.2, 0.4]),
+        )
+
+        def place_gas(cell_gas):
+            total = 0.0
+            for cell, components in cell_gas.items():
+                target = inventories.setdefault(cell, {})
+                for name, moles in components.items():
+                    target[name] = target.get(name, 0.0) + moles
+                    total += moles
+            return total
+
+        coupled = SimpleNamespace(
+            _initialized=True,
+            _position_to_cell_id=lambda pos: np.zeros(
+                len(pos), dtype=np.int32),
+            gas_moles=lambda cell: dict(inventories.get(cell, {})),
+            place_gas=place_gas,
+        )
+        host = SimpleNamespace(
+            main_window=SimpleNamespace(mesh_system=mesh),
+            coupled_sim=coupled,
+            gas_bubbles_updated=MagicMock(),
+            status_message=MagicMock(),
+            _bubbles=[] if bubbles is None else bubbles,
+            _pending_bubble_clusters=[],
+            _bubble_serial=100,
+            BUBBLE_MAX_RADIUS=SimulationWorker.BUBBLE_MAX_RADIUS,
+            BUBBLE_BATCH_LIMIT=SimulationWorker.BUBBLE_BATCH_LIMIT,
+            BUBBLE_ACTIVE_LIMIT=SimulationWorker.BUBBLE_ACTIVE_LIMIT,
+        )
+        host._bubble_radius_for_moles = (
+            SimulationWorker._bubble_radius_for_moles)
+        for name in (
+                "_water_surface_y", "_bubble_piece_count",
+                "_make_bubble_cluster", "_queue_bubble_cluster",
+                "_release_pending_bubble_clusters", "_constrain_bubble_cluster",
+                "_sync_bubble_inventories", "_emit_bubbles",
+                "_vent_bubble", "_bubble_cell_for_position",
+                "_push_gas_transfer_areas",
+                "_step_bubbles", "place_substance_request"):
+            setattr(host, name, MethodType(getattr(SimulationWorker, name), host))
+        return host
+
+    @staticmethod
+    def _bubble(position, moles):
+        from coupled_chemistry_physics_gui import SimulationWorker
+        return {
+            "position": np.asarray(position, dtype=np.float64),
+            "radius": SimulationWorker._bubble_radius_for_moles(moles),
+            "cell": 0,
+            "components": {"CO2(g)": moles},
+            "remaining_components": {"CO2(g)": moles},
+            "age": 0.0,
+            "phase": 0.7,
+        }
+
+    def test_solid_inventory_follows_particles_across_cells(self):
+        from coupled_chemistry_physics_gui import SimulationWorker
+
+        transfers = []
+        coupled = SimpleNamespace(
+            _position_to_cell_id=lambda pos: np.array(
+                [2 if p[1] < 0.15 else 3 for p in pos], dtype=np.int32),
+            relocate_solid_inventory=lambda items: transfers.extend(items),
+        )
+        batch = {
+            "ids": [1, 2, 3],
+            "phase": "Calcite",
+            "cell_by_pid": {1: 0, 2: 0, 3: 1},
+            "remaining": {0: 0.006, 1: 0.003},
+            "initial": {0: 0.01, 1: 0.005},
+            "pos_by_pid": {
+                1: np.array([0.0, 0.10, 0.0]),
+                2: np.array([0.02, 0.20, 0.0]),
+                3: np.array([0.0, 0.20, 0.0]),
+            },
+        }
+        host = SimpleNamespace(_solid_batches=[batch], coupled_sim=coupled)
+        SimulationWorker._migrate_solid_cell_inventory(host)
+
+        self.assertEqual(batch["cell_by_pid"], {1: 2, 2: 3, 3: 3})
+        self.assertAlmostEqual(batch["remaining"][2], 0.003)
+        self.assertAlmostEqual(batch["remaining"][3], 0.006)
+        self.assertAlmostEqual(batch["initial"][2], 0.005)
+        self.assertAlmostEqual(batch["initial"][3], 0.01)
+        self.assertAlmostEqual(sum(item[3] for item in transfers), 0.009)
+
+    def test_large_gas_cluster_is_bounded_and_conserves_moles(self):
+        host = self._make_bubble_host()
+        components = {"CO2(g)": 0.05, "O2(g)": 0.01}
+        children, pieces = host._queue_bubble_cluster(
+            np.array([0.0, 0.3, 0.0]), 0, components)
+
+        self.assertGreater(pieces, host.BUBBLE_BATCH_LIMIT)
+        self.assertEqual(len(children), host.BUBBLE_BATCH_LIMIT)
+        self.assertEqual(len(host._pending_bubble_clusters), 1)
+        host._bubbles.extend(children)
+        self.assertLessEqual(
+            len(children), host.BUBBLE_ACTIVE_LIMIT)
+        for child in children:
+            self.assertLessEqual(
+                child["radius"], host.BUBBLE_MAX_RADIUS + 1.0e-12)
+        for name, moles in components.items():
+            tracked = sum(
+                child["remaining_components"][name] for child in children)
+            tracked += sum(
+                cluster["remaining_components"][name]
+                for cluster in host._pending_bubble_clusters)
+            self.assertAlmostEqual(tracked, moles)
+
+        host._release_pending_bubble_clusters(0.5)
+        self.assertEqual(len(host._bubbles), host.BUBBLE_ACTIVE_LIMIT)
+        self.assertTrue(host._pending_bubble_clusters)
+        pending = host._pending_bubble_clusters[0]
+        self.assertEqual(pending["next"], host.BUBBLE_ACTIVE_LIMIT)
+        for name, moles in components.items():
+            tracked = sum(
+                child["remaining_components"][name]
+                for child in host._bubbles)
+            tracked += pending["remaining_components"][name]
+            self.assertAlmostEqual(tracked, moles)
+
+        remaining_moles = sum(pending["remaining_components"].values())
+        host._bubbles = []
+        host._release_pending_bubble_clusters(0.5)
+        self.assertFalse(host._pending_bubble_clusters)
+        self.assertAlmostEqual(
+            sum(sum(child["remaining_components"].values())
+                for child in host._bubbles),
+            remaining_moles)
+
+    def test_gas_placement_only_creates_visible_bubbles_underwater(self):
+        air_host = self._make_bubble_host()
+        air_host.place_substance_request(
+            np.array([0.0, 0.9, 0.0]), "co2_g", 0.001)
+        self.assertEqual(air_host._bubbles, [])
+        self.assertAlmostEqual(
+            air_host.coupled_sim.gas_moles(0)["CO2(g)"], 0.001)
+        self.assertIn("空气", air_host.status_message.emit.call_args[0][0])
+
+        water_host = self._make_bubble_host()
+        water_host.place_substance_request(
+            np.array([0.0, 0.2, 0.0]), "co2_g", 0.05)
+        self.assertEqual(
+            len(water_host._bubbles), water_host.BUBBLE_BATCH_LIMIT)
+        self.assertTrue(water_host._pending_bubble_clusters)
+        self.assertIn("分批", water_host.status_message.emit.call_args[0][0])
+        self.assertAlmostEqual(
+            water_host.coupled_sim.gas_moles(0)["CO2(g)"], 0.05)
+        for bubble in water_host._bubbles:
+            self.assertLessEqual(
+                bubble["radius"], water_host.BUBBLE_MAX_RADIUS + 1.0e-12)
+            self.assertLess(
+                bubble["position"][1] + bubble["radius"], 0.5)
+
+    def test_bubbles_split_at_size_limit_and_pop_at_surface(self):
+        small = 0.000005
+        large = 0.001
+        rising = self._bubble([0.0, 0.20, 0.0], small)
+        popping = self._bubble([0.0, 0.60, 0.0], small)
+        oversized = self._bubble([0.02, 0.20, 0.0], large)
+        host = self._make_bubble_host(
+            [rising, popping, oversized],
+            inventories={0: {"CO2(g)": small * 2 + large}})
+        host._step_bubbles(0.05)
+
+        self.assertFalse(any(child is popping for child in host._bubbles))
+        self.assertFalse(any(child is oversized for child in host._bubbles))
+        self.assertGreater(len(host._bubbles), 1)
+        for child in host._bubbles:
+            self.assertLessEqual(
+                child["radius"], host.BUBBLE_MAX_RADIUS + 1.0e-6)
+            self.assertLess(child["position"][1] + child["radius"], 0.5 + 1.0e-6)
+        self.assertAlmostEqual(
+            sum(child["remaining_components"]["CO2(g)"]
+                for child in host._bubbles),
+            small + large)
+
+    def test_bubble_inventory_sync_scales_down_active_and_queued_gas(self):
+        active = self._bubble([0.0, 0.2, 0.0], 0.01)
+        host = self._make_bubble_host(
+            [active], inventories={0: {"CO2(g)": 0.015}})
+        host._queue_bubble_cluster(
+            np.array([0.0, 0.2, 0.0]), 0, {"CO2(g)": 0.02})
+        host._sync_bubble_inventories()
+        tracked = sum(
+            child["remaining_components"]["CO2(g)"]
+            for child in host._bubbles)
+        tracked += sum(
+            cluster["remaining_components"]["CO2(g)"]
+            for cluster in host._pending_bubble_clusters)
+        self.assertAlmostEqual(tracked, 0.015)
+
+    def test_rising_bubble_moves_gas_inventory_across_cells(self):
+        small = 0.000005
+        bubble = self._bubble([0.0, 0.15, 0.0], small)
+        inventories = {0: {"CO2(g)": small}}
+        host = self._make_bubble_host([bubble], inventories=inventories)
+        moved = []
+
+        def relocate(items):
+            for name, frm, to, moles in items:
+                moved.append((name, int(frm), int(to), float(moles)))
+                left = inventories[frm].get(name, 0.0) - moles
+                if left <= 1e-15:
+                    inventories[frm].pop(name, None)
+                else:
+                    inventories[frm][name] = left
+                target = inventories.setdefault(int(to), {})
+                target[name] = target.get(name, 0.0) + moles
+
+        host.coupled_sim.relocate_gas_inventory = relocate
+        host.coupled_sim._position_to_cell_id = (
+            lambda pos: np.ones(len(pos), dtype=np.int32))
+        host._step_bubbles(0.05)
+        self.assertEqual(len(host._bubbles), 1)
+        self.assertEqual(host._bubbles[0]["cell"], 1)
+        self.assertEqual(len(moved), 1)
+        name, old_cell, new_cell, moles = moved[0]
+        self.assertEqual((name, old_cell, new_cell), ("CO2(g)", 0, 1))
+        self.assertAlmostEqual(moles, small)
+
+    def test_bubble_reaching_surface_vents_inventory(self):
+        small = 0.000005
+        bubble = self._bubble([0.0, 0.49, 0.0], small)
+        inventories = {0: {"CO2(g)": small}}
+        host = self._make_bubble_host([bubble], inventories=inventories)
+        vented = []
+
+        def vent(cell, components):
+            vented.append((int(cell), dict(components)))
+            for name, moles in components.items():
+                left = max(0.0, inventories[cell].get(name, 0.0) - moles)
+                if left <= 1e-15:
+                    inventories[cell].pop(name, None)
+                else:
+                    inventories[cell][name] = left
+
+        host.coupled_sim.vent_gas = vent
+        host._step_bubbles(0.05)
+        self.assertEqual(host._bubbles, [])
+        self.assertEqual(len(vented), 1)
+        self.assertAlmostEqual(vented[0][1]["CO2(g)"], small)
+        self.assertEqual(inventories[0], {})
+
+    def test_bubble_liquid_side_area_is_registered_in_m2(self):
+        from modular_mesh_system.utils.config import CONFIG
+        small = 0.000005
+        bubble = self._bubble([0.0, 0.2, 0.0], small)
+        host = self._make_bubble_host(
+            [bubble], inventories={0: {"CO2(g)": small}})
+        areas = []
+        host.coupled_sim.set_gas_transfer_areas = (
+            lambda mapping: areas.append(dict(mapping)))
+        host._emit_bubbles()
+        self.assertEqual(len(areas), 1)
+        radius = host._bubbles[0]["radius"]
+        expected = 4.0 * np.pi * (radius * CONFIG.METERS_PER_UNIT) ** 2
+        self.assertAlmostEqual(areas[0][0], expected, places=15)
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# 单元间有效扩散（溶质不再冻在溶解处）
+# ══════════════════════════════════════════════════════════════════════════
+
+class TestCellDiffusion(unittest.TestCase):
+    """真机实测背景：倒纯水 60 s，Cl 粒子间标准差与高 Cl 团质心纹丝
+    不动——平流只存在于运动的粒子上，沉降水体必须补单元间扩散。"""
+
+    def _wet_sim(self):
+        from coupled_simulation import CoupledSimulation
+        sim = CoupledSimulation(phreeqc_rm=None, chem_grid_dim=2)
+        sim.comp_names = ["H", "Cl"]
+        sim.n_comps = 2
+        # 单元 0/1 沿 x 相邻，各放 1000 个粒子（等水量）；其余全干
+        for cell in (0, 1):
+            sim.chem_field._cell_lists[cell].extend(
+                range(cell * 1000 + 1, cell * 1000 + 1001))
+        return sim
+
+    def test_diffusion_mixes_and_conserves_moles(self):
+        sim = self._wet_sim()
+        conc = np.zeros((8, 2))
+        conc[0, 1] = 1.0
+        water = sim._chem_cell_water_liters()
+        total_before = float((conc[:, 1] * water).sum())
+        for _ in range(40):
+            conc = sim._diffuse_cell_concentrations(conc, 0.067)
+        self.assertGreater(conc[1, 1], 0.9 * conc[0, 1],
+                           "40 步后相邻湿单元应已接近平混")
+        total_after = float((conc[:, 1] * water).sum())
+        self.assertAlmostEqual(total_after, total_before,
+                               delta=total_before * 1e-9)
+
+    def test_one_step_is_capped_and_dry_cells_never_participate(self):
+        sim = self._wet_sim()
+        conc = np.zeros((8, 2))
+        conc[0, 1] = 1.0
+        out = sim._diffuse_cell_concentrations(conc, 0.067)
+        self.assertGreater(out[1, 1], 0.0)
+        self.assertLess(out[1, 1], 0.5, "稳定性封顶：单步不得过半转移")
+        self.assertEqual(float(out[3, 1]), 0.0, "干单元不参与")
+
+    def test_zero_coefficient_is_noop(self):
+        sim = self._wet_sim()
+        sim.chem_diffusion_m2_s = 0.0
+        conc = np.zeros((8, 2))
+        conc[0, 1] = 1.0
+        out = sim._diffuse_cell_concentrations(conc, 0.067)
+        self.assertTrue(np.array_equal(out, conc))
 
 
 # ══════════════════════════════════════════════════════════════════════════

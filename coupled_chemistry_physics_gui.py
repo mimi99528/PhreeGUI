@@ -24,6 +24,7 @@ import traceback
 from typing import Dict, List, Optional, Tuple
 from dataclasses import dataclass, field
 import numpy as np
+import substances
 
 
 def _force_utf8_streams():
@@ -49,9 +50,11 @@ from PySide6.QtWidgets import (
     QPushButton, QSlider, QLabel, QCheckBox, QComboBox, QGroupBox,
     QTextEdit, QSplitter, QFrame, QTabWidget, QGridLayout, QLineEdit,
     QDoubleSpinBox, QSpinBox, QProgressBar, QFileDialog, QMessageBox,
-    QDockWidget, QScrollArea
+    QDockWidget, QScrollArea, QListWidget, QListWidgetItem,
+    QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView
 )
-from PySide6.QtCore import Qt, QTimer, Signal, Slot, QObject, QThread, QRect
+from PySide6.QtCore import (
+    Qt, QTimer, Signal, Slot, QObject, QThread, QRect, QSignalBlocker)
 from PySide6.QtGui import QFont, QColor, QPainter, QPen, QBrush, QImage
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 
@@ -67,18 +70,27 @@ except ImportError as e:
     MODULAR_MESH_AVAILABLE = False
 
 try:
-    from coupled_simulation import CoupledSimulation, Particle
+    from coupled_simulation import (
+        CoupledSimulation, Particle, GAS_MOLAR_VOLUME_L,
+        CHEM_STEP_RATIO, DEFAULT_CHEM_DT)
     COUPLED_SIM_AVAILABLE = True
 except ImportError as e:
     print(f"警告: 无法导入耦合仿真模块: {e}")
     COUPLED_SIM_AVAILABLE = False
 
 try:
-    from phreeqc_config import FLUID_TYPE_NAMES, WATER_COMPOSITIONS
+    from phreeqc_config import (
+        FLUID_TYPE_NAMES, WATER_COMPOSITIONS, liquid_molarity_bounds,
+        selected_output_species)
 except ImportError as e:
     print(f"警告: 无法导入 phreeqc_config: {e}")
-    FLUID_TYPE_NAMES = {1: "水", 2: "酸性溶液 (HCl)", 3: "碱性溶液 (NaOH)"}
+    FLUID_TYPE_NAMES = {1: "水", 2: "盐酸 (HCl)", 3: "氢氧化钠溶液 (NaOH)"}
     WATER_COMPOSITIONS = {1: None, 2: None, 3: None}
+    liquid_molarity_bounds = None
+
+    def selected_output_species(headings):
+        return [h[2:h.index("(")] for h in headings
+                if str(h).startswith("m_") and "(mol/kgw)" in str(h)]
 
 # 配置日志：默认 INFO；诊断时用 PHREEGUI_LOG_LEVEL=DEBUG 启动
 logging.basicConfig(
@@ -267,10 +279,15 @@ class SimulationWorker(QObject):
     # 信号定义
     simulation_updated = Signal(dict)  # 发送仿真状态
     concentration_updated = Signal(np.ndarray)  # 发送浓度数据
-    ph_data_updated = Signal(np.ndarray)  # 新增：发送pH数据
+    field_metadata_updated = Signal(str, bool)  # 实际指标、是否物质量
+    ph_data_updated = Signal(np.ndarray)  # 保留 pH 信号契约
+    particle_field_updated = Signal(str, np.ndarray)  # 指标名与粒子着色标量场
+    inventory_updated = Signal(dict)  # 整杯物料库存
     error_occurred = Signal(str)  # 发送错误信息
     simulation_initialized = Signal(bool)  # 仿真初始化完成信号
     particles_updated = Signal(np.ndarray)  # 粒子数据更新信号
+    static_solids_updated = Signal(np.ndarray, np.ndarray)  # 可见固体位置与半径
+    gas_bubbles_updated = Signal(np.ndarray, np.ndarray)  # 气泡位置与半径
     status_message = Signal(str)  # worker 线程 -> 主线程状态栏（跨线程只能走信号）
     
     def __init__(self):
@@ -283,11 +300,35 @@ class SimulationWorker(QObject):
         # 每个 UI 帧跑几次物理步。dt≈0.003s、60FPS 时 1 子步 ≈ 0.18× 实时，
         # 水面看起来像慢动作糖浆；默认 3 子步 ≈ 0.54× 实时，可在调试面板实时调。
         self.physics_substeps = 3
+        # 溶解 / 气液传质的时间倍率（1.0 = 按真实化学时间积分）。
+        # 它只乘在动力学速率上，不改 PHREEQC 的平衡计算和物理 dt。
+        self.kinetics_time_scale = 1.0
+        # 化学步频率与化学时间步：界面默认值与 CoupledSimulation 的真实
+        # 默认值一致（以前界面写死 2 帧 / 3600 s，却从未下发，纯装饰）。
+        self.chem_step_ratio = CHEM_STEP_RATIO
+        self.chem_dt = DEFAULT_CHEM_DT
+        # 化学时间默认按真实墙钟推进：每次化学步推进"距上次化学步真实过了多久"，
+        # 所以化学时间/墙钟 ≡ 1.00，与机器快慢、粒子多少、化学步频率都无关。
+        # 实测（27 个盐酸粒子、1× 速度）定长 0.067 s 会跑到 19.4 步/s，
+        # 化学时间是墙钟的 1.30 倍；固定步长做不到跟住真实时间，故默认走自动。
+        self.chem_real_time = True
+        # 每种液体的溶质摩尔浓度 mol/L（界面浓度滑块写入）。
+        # 缺席 = 用 phreeqc_config 里该液体的默认浓度，绝不自己猜一个。
+        self.liquid_molarity: Dict[int, float] = {}
+        # 投放固体时的等效反应颗粒半径（米）；0 = 按静止颗粒数自动算。
+        self.solid_grain_radius_m: float = 0.0
         self.simulation_timer = None  # 在 worker 线程的 start_simulation 里创建
 
         # 分布图指标：由场景决定（'solute' / 'ph' / 'Fe' / 'C' 或组分名）。
         # 默认为 'solute'，主窗口切换场景时通过 worker_field_kind_requested 改。
         self.field_kind = "solute"
+        self.field_amount = False
+        self.particle_field = "ph"
+        self.particle_log_scale = True
+        self._solid_batches: List[Dict] = []
+        self._bubbles: List[Dict] = []
+        self._pending_bubble_clusters: List[Dict] = []
+        self._bubble_serial = 0
 
         # 【决策 D9】pH 账目。闭合式：
         #   frames_emitted + frames_no_data_at_all + fetch_failed
@@ -402,6 +443,8 @@ class SimulationWorker(QObject):
                 # 执行实际的初始化
                 self.coupled_sim.initialize()
                 self.coupled_sim._initialized = True
+                # 界面在 worker 就绪前就可能改过化学设置，这里统一补发。
+                self._apply_chem_settings()
                 logger.info("耦合仿真系统延迟初始化完成")
             except Exception as e:
                 logger.error(f"延迟初始化失败: {e}")
@@ -422,6 +465,9 @@ class SimulationWorker(QObject):
 
         self.is_running = True
         self.is_paused = False
+        # 重新开始：真实时间化学时钟重置，否则第一次化学步会把"启动前那段时间"
+        # 当成化学时长一次性推进去。
+        self._reset_chem_clock()
         if not self.simulation_timer.isActive():
             self.simulation_timer.start(int(self.frame_delay * 1000 / self.speed_factor))
 
@@ -453,11 +499,21 @@ class SimulationWorker(QObject):
             # 执行仿真步骤（物理+化学由coupled_sim.step()统一管理）
             if self.coupled_sim:
                 substeps = max(1, min(8, int(getattr(self, 'physics_substeps', 1))))
+                steps_run = 0
                 for _ in range(substeps):
                     stats = self.coupled_sim.step()
+                    steps_run += 1
                     if not self.is_running or self.is_paused:
                         break
-                
+                if isinstance(stats, dict):
+                    # 自动模式的实际步长在 coupled_sim 的化学步执行处算，
+                    # 这里只把"最近一次用的步长"报给界面显示。
+                    stats["chem_dt_used"] = float(self.coupled_sim.chem_dt)
+                elapsed_dt = float(CONFIG.DEFAULT_TIME_STEP) * steps_run
+                self._step_bubbles(elapsed_dt)
+                # 落沙沉降放在物理/化学步之后：本帧 sync 已建立 pid→行号映射，
+                # 此刻把落下的固体写回求解器，下一帧水就会按新位置绕流。
+                self._step_solids(elapsed_dt)
                 # 发送粒子数据更新信号
                 if hasattr(self.main_window, 'mesh_system') and self.coupled_sim:
                     # 直接从mesh_system获取最新的粒子位置，确保数据同步
@@ -480,88 +536,9 @@ class SimulationWorker(QObject):
                             # 发送空数组作为回退
                             self.particles_updated.emit(np.zeros((0, 3), dtype=np.float32))
                 
-                # 获取化学浓度数据用于可视化
-                # 【分布图修复】旧代码取 conc_data[:, 0] —— 那是组分 0 = H（水本身
-                # 的元素总量，约 110.68 mol/L 的常数），一维数组再被 pad 成 50x50，
-                # 所以永远是"一片均匀色、不像真实分布"。
-                # 现在改用 get_2d_field()：
-                #   - 'solute' = 真实溶质(Cl/Na/…)在 X-Z 平面上沿 Y 的柱积分；
-                #   - 'ph'     = 按柱取最偏离 7 的 pH（酸碱中和 / 碳酸盐场景）；
-                #   - 'Fe+2' / 'C' = SelectedOutput 里该物种 / 组分的柱积分
-                #                    （氧化还原场景看亚铁被氧化掉）。
-                # 具体看哪个量由场景决定（self.field_kind），主窗口切换场景时改。
-                # 只有 'solute' 这一种"自动挑溶质"的指标在主场景没溶质时退到
-                # 'ph'；显式指定的指标即使整场接近 0 也照实画（那是真实结果）。
-                if hasattr(self.coupled_sim, 'get_2d_field'):
-                    try:
-                        kind = getattr(self, 'field_kind', 'solute') or 'solute'
-                        field = self.coupled_sim.get_2d_field(kind)
-                        has_finite = (field is not None and field.size > 0
-                                      and np.any(np.isfinite(field)))
-                        if kind == 'solute':
-                            # 纯水场景没有溶质：整场 0 画出来是"一片假热区"，
-                            # 这时才退到 pH。显式指定的指标（ph / Fe+2 / C …）
-                            # 即使数值很小也是真实结果，不许被替换掉标题。
-                            usable = (has_finite
-                                      and float(np.nanmax(np.abs(field))) > 1e-9)
-                            if not usable:
-                                logger.debug("分布场 solute 本帧无溶质，退到 pH 场")
-                                field = self.coupled_sim.get_2d_field('ph')
-                                usable = (field is not None and field.size > 0
-                                          and np.any(np.isfinite(field)))
-                        else:
-                            usable = has_finite
-                        if usable:
-                            self.concentration_updated.emit(
-                                np.asarray(field, dtype=np.float64))
-                    except Exception as e:
-                        logger.error(f"获取化学浓度分布失败: {e}")
-                        logger.error(traceback.format_exc())
-                
-                # 获取并发送pH数据用于颜色渲染
-                if hasattr(self.coupled_sim, 'get_particle_ph'):
-                    try:
-                        # 【修复 b6】get_particle_ph() 不再接受"组分列号"参数：
-                        # pH 只能来自 PHREEQC 的 SelectedOutput，不是某一列浓度。
-                        # 拿不到时返回 None，界面按"无 pH 数据"处理，
-                        # 绝不再用 -log10(元素H总量) 编一个数出来。
-                        #
-                        # 【决策 D9 —— 用户裁决：按粒子画「无数据」，其余照画】
-                        # 原逻辑是"数组里只要有**任何一个** NaN 就整帧不发"，
-                        # 并打 logger.warning("pH数据包含无效值，跳过发送")。
-                        # run10 实测 575 帧里 297 帧（52%）因此完全没有 pH 更新，
-                        # 而这些 NaN 恰恰是 get_particle_ph 按 _chem_mapped_mask
-                        # 诚实标出的"该粒子本步没参与化学反应"（见
-                        # coupled_simulation.py :1125）。也就是说：数据没错，
-                        # 是显示层把"有一部分没数据"误判成"整帧不可用"。
-                        # 现在：NaN = 该粒子无数据 → 原样发给渲染器画「无数据」色；
-                        # ±inf 不是合法 pH，统一并入"无数据"（NaN），绝不留在数组里
-                        # 污染 min/max；整帧丢弃路径删除。
-                        ph_raw = self.coupled_sim.get_particle_ph()
-                        if ph_raw is None or ph_raw.size == 0:
-                            # 没有粒子 / SelectedOutput 不可用：如实记账，不发帧。
-                            # 注意这不是"丢弃无效数据"，是"根本没有数据"。
-                            self.ph_accounting["frames_no_data_at_all"] += 1
-                            logger.debug("本帧无 pH 数据（还没有粒子，或 pH 列不可用）")
-                        else:
-                            ph_data = np.array(ph_raw, dtype=np.float64, copy=True)
-                            inf_mask = np.isinf(ph_data)
-                            n_inf = int(np.count_nonzero(inf_mask))
-                            if n_inf:
-                                ph_data[inf_mask] = np.nan
-                                self.ph_accounting["inf_as_no_data"] += n_inf
-                            n_no_data = int(np.count_nonzero(np.isnan(ph_data)))
-                            n_ok = int(ph_data.size) - n_no_data
-                            self.ph_accounting["frames_emitted"] += 1
-                            self.ph_accounting["values_ok"] += n_ok
-                            self.ph_accounting["values_no_data"] += n_no_data
-                            self.ph_data_updated.emit(ph_data)
-                            logger.debug(
-                                "发送pH数据，长度=%d, 有值=%d, 无数据=%d",
-                                ph_data.size, n_ok, n_no_data)
-                    except Exception as e:
-                        self.ph_accounting["fetch_failed"] += 1
-                        logger.error(f"获取pH数据失败: {e}")
+                self._emit_distribution_data()
+                self._emit_particle_data()
+                self._emit_inventory()
                 
                 # 检查数据同步状态
                 if hasattr(self.main_window, 'mesh_system'):
@@ -608,11 +585,79 @@ class SimulationWorker(QObject):
             logger.error(f"仿真步骤执行错误: {e}")
             self.error_occurred.emit(f"仿真错误: {str(e)}")
             self.stop_simulation()
-    
+
+    def _emit_distribution_data(self) -> None:
+        if self.coupled_sim is None or not hasattr(self.coupled_sim, "get_2d_field"):
+            return
+        try:
+            kind = self.field_kind or "solute"
+            amount = bool(self.field_amount) and kind != "ph"
+            field = self.coupled_sim.get_2d_field(kind, amount=amount)
+            has_finite = (field is not None and field.size > 0
+                          and np.any(np.isfinite(field)))
+            if kind == "solute" and not (
+                    has_finite and float(np.nanmax(np.abs(field))) > 1e-9):
+                kind = "ph"
+                amount = False
+                field = self.coupled_sim.get_2d_field(kind)
+                has_finite = (field is not None and field.size > 0
+                              and np.any(np.isfinite(field)))
+            if not has_finite:
+                n = self.coupled_sim.chem_field.n_chem_cells_per_dim
+                field = np.full((n, n), np.nan, dtype=np.float64)
+            self.field_metadata_updated.emit(kind, amount)
+            self.concentration_updated.emit(
+                np.asarray(field, dtype=np.float64))
+        except Exception as e:
+            logger.error("获取化学空间分布失败: %s", e)
+            logger.error(traceback.format_exc())
+
+    def _emit_particle_data(self) -> None:
+        if self.coupled_sim is None or not hasattr(self.coupled_sim, "get_particle_field"):
+            return
+        kind = self.particle_field or "ph"
+        try:
+            raw = self.coupled_sim.get_particle_field(kind)
+            if raw is None or raw.size == 0:
+                if kind == "ph":
+                    self.ph_accounting["frames_no_data_at_all"] += 1
+                self.particle_field_updated.emit(kind, np.zeros(0, dtype=np.float64))
+                return
+            values = np.array(raw, dtype=np.float64, copy=True)
+            inf_mask = np.isinf(values)
+            if np.any(inf_mask):
+                values[inf_mask] = np.nan
+                if kind == "ph":
+                    self.ph_accounting["inf_as_no_data"] += int(inf_mask.sum())
+            if kind == "ph":
+                n_no_data = int(np.isnan(values).sum())
+                self.ph_accounting["frames_emitted"] += 1
+                self.ph_accounting["values_ok"] += int(values.size) - n_no_data
+                self.ph_accounting["values_no_data"] += n_no_data
+                self.ph_data_updated.emit(values)
+            self.particle_field_updated.emit(kind, values)
+        except Exception as e:
+            if kind == "ph":
+                self.ph_accounting["fetch_failed"] += 1
+            logger.error("获取粒子着色标量场失败: %s", e)
+            logger.error(traceback.format_exc())
+
+    def _emit_inventory(self) -> None:
+        if self.coupled_sim is None or not hasattr(self.coupled_sim, "get_beaker_inventory"):
+            return
+        try:
+            self.inventory_updated.emit(self.coupled_sim.get_beaker_inventory())
+        except Exception as e:
+            logger.error("获取整杯物料库存失败: %s", e)
+            logger.error(traceback.format_exc())
+
     @Slot()
     def pause_simulation(self):
         """暂停/继续仿真（在 worker 线程执行，定时器也归本线程）"""
         self.is_paused = not self.is_paused
+        # 暂停期间墙钟照走但不跑化学，恢复时必须重新起算，
+        # 否则"暂停 5 分钟"会被当成 5 分钟化学时间一次性算进去。
+        self._reset_chem_clock()
         if self.simulation_timer is not None:
             if self.is_paused:
                 self.simulation_timer.stop()
@@ -642,6 +687,121 @@ class SimulationWorker(QObject):
         """设置每 UI 帧的物理子步数（worker 线程执行，下一 tick 即生效）。"""
         self.physics_substeps = max(1, min(8, int(n)))
 
+    @Slot(float)
+    def set_kinetics_time_scale(self, scale: float):
+        """设置溶解/气液传质的加速倍率（1.0 = 真实化学时间）。
+
+        只影响反应速率积分，不影响 PHREEQC 平衡、物理 dt 或化学步频率；
+        它是"演示加速"旋钮，界面上必须如实标注。
+        """
+        try:
+            value = float(scale)
+        except (TypeError, ValueError):
+            return
+        if not np.isfinite(value) or value <= 0.0:
+            return
+        self.kinetics_time_scale = value
+        setter = getattr(self.coupled_sim, "set_kinetics_time_scale", None)
+        if setter is not None:
+            setter(value)
+
+    @Slot(int)
+    def set_chem_step_ratio(self, n: int):
+        """设置每 N 帧物理步执行一次化学步（下一化学帧生效）。"""
+        self.chem_step_ratio = max(1, int(n))
+        if self.coupled_sim is not None:
+            self.coupled_sim.chem_step_ratio = self.chem_step_ratio
+
+    @Slot(float)
+    def set_chem_dt(self, dt: float):
+        """设置化学时间步长（秒）；正数校验，下一化学帧生效。"""
+        try:
+            value = float(dt)
+        except (TypeError, ValueError):
+            return
+        if not np.isfinite(value) or value <= 0.0:
+            return
+        self.chem_dt = value
+        if self.coupled_sim is not None:
+            self.coupled_sim.chem_dt = value
+
+    @Slot(bool)
+    def set_chem_real_time(self, enabled: bool):
+        """化学时间是否跟随真实墙钟（True=自动，False=用界面设定的固定 chem_dt）。"""
+        self.chem_real_time = bool(enabled)
+        if self.coupled_sim is not None:
+            self.coupled_sim.chem_real_time = self.chem_real_time
+            if not self.chem_real_time:
+                # 自动模式每次化学步都会覆写 coupled_sim.chem_dt；切回手动必须
+                # 立刻把用户设定的固定值交还回去，否则还按最后那个自动值跑。
+                self.coupled_sim.chem_dt = float(self.chem_dt)
+            self._reset_chem_clock()
+
+    @Slot(int, float)
+    def set_liquid_molarity(self, fluid_type: int, molarity: float):
+        """记住某号液体的溶质摩尔浓度（界面浓度滑块/输入框写入）。
+
+        只对**之后新合成**的粒子生效：已经存在的水滴化学状态不动，
+        否则用户调一下滑块就会把整杯水的历史抹掉。
+        """
+        try:
+            fluid_type = int(fluid_type)
+            value = float(molarity)
+        except (TypeError, ValueError):
+            return
+        if not np.isfinite(value) or value < 0.0:
+            return
+        if liquid_molarity_bounds is None:
+            # phreeqc_config 没导入成功（纯物理模式）：没有浓度概念，忽略
+            return
+        _default, upper, stoich = liquid_molarity_bounds(fluid_type)
+        if not stoich:
+            return          # 纯水没有溶质，滑块对它无意义
+        self.liquid_molarity[fluid_type] = min(value, float(upper))
+
+    def _molarity_for(self, fluid_type: int) -> Optional[float]:
+        """该液体本次播种用的浓度；没设过就是 None（= 用 phreeqc_config 默认值）。"""
+        return self.liquid_molarity.get(int(fluid_type))
+
+    @Slot(float)
+    def set_solid_grain_radius(self, radius_mm: float):
+        """设置投放固体时的等效反应晶粒半径（毫米）。
+
+        0 或非正数 = 恢复默认：每颗投放的静止颗粒算一颗晶粒。
+        同时改反应表面积和固体颗粒的渲染大小（物理边界尺寸仍由
+        SPH 间距决定，不能跟着变，否则边界密度会失真）。
+        """
+        try:
+            value = float(radius_mm)
+        except (TypeError, ValueError):
+            return
+        if not np.isfinite(value) or value <= 0.0:
+            self.solid_grain_radius_m = 0.0
+        else:
+            # 1 µm 以下已经比任何真实粉体都细，再小只是把溶解推到瞬间
+            self.solid_grain_radius_m = min(value, 50.0) * 1.0e-3
+        # 已投放的固体也立即按新半径重画，用户调参时画面马上有反馈
+        if self._solid_batches:
+            self._emit_static_solids()
+
+    def _apply_chem_settings(self) -> None:
+        """把 worker 侧保存的化学设置写进新建的耦合仿真实例。"""
+        if self.coupled_sim is None:
+            return
+        self.coupled_sim.chem_step_ratio = int(self.chem_step_ratio)
+        self.coupled_sim.chem_dt = float(self.chem_dt)
+        # 真实时间口径由 coupled_sim 在化学步执行处自己算，这里只下发开关。
+        self.coupled_sim.chem_real_time = bool(self.chem_real_time)
+        setter = getattr(self.coupled_sim, "set_kinetics_time_scale", None)
+        if setter is not None:
+            setter(self.kinetics_time_scale)
+
+    def _reset_chem_clock(self) -> None:
+        """真实时间化学时钟重新起算：启动、恢复、切手动时都要调。"""
+        reset = getattr(self.coupled_sim, "reset_chem_clock", None)
+        if reset is not None:
+            reset()
+
     @Slot(str)
     def set_field_kind(self, kind: str):
         """设置分布图取哪个量（worker 线程执行，下一 tick 即生效）。
@@ -652,12 +812,39 @@ class SimulationWorker(QObject):
         if not kind:
             return
         self.field_kind = kind
+        if getattr(self.coupled_sim, "_initialized", False):
+            self._emit_distribution_data()
+
+    @Slot(bool)
+    def set_field_amount(self, amount: bool):
+        self.field_amount = bool(amount)
+        if getattr(self.coupled_sim, "_initialized", False):
+            self._emit_distribution_data()
+
+    @Slot(str)
+    def set_particle_field(self, kind: str):
+        kind = (kind or "").strip()
+        if not kind:
+            return
+        self.particle_field = kind
+        if getattr(self.coupled_sim, "_initialized", False):
+            self._emit_particle_data()
+
+    @Slot(bool)
+    def set_particle_log_scale(self, log_scale: bool):
+        self.particle_log_scale = bool(log_scale)
+        if getattr(self.coupled_sim, "_initialized", False):
+            self._emit_particle_data()
 
     def cleanup(self):
         """清理资源。必须在本对象所属线程调用（主窗口用 BlockingQueuedConnection）。"""
         self.stop_simulation()
         if self.initialization_timer is not None:
             self.initialization_timer.stop()
+        self._solid_batches.clear()
+        self._bubbles.clear()
+        self._emit_static_solids()
+        self._emit_bubbles()
 
     @Slot(object, int, int)
     def add_particles_request(self, position, fluid_type: int, count: int):
@@ -729,7 +916,7 @@ class SimulationWorker(QObject):
                     if not new_ids:
                         raise RuntimeError("add_particles 没有返回任何 particleId")
                     total_seeded += self.coupled_sim.seed_particle_chemistry(
-                        new_ids, fluid_type)
+                        new_ids, fluid_type, self._molarity_for(fluid_type))
                     total_added += len(new_ids)
                     remaining -= n_now
 
@@ -760,12 +947,890 @@ class SimulationWorker(QObject):
                   f"粒子数 {particle_count_before} -> {particle_count_after}，"
                   f"化学播种 {total_seeded} 个，分块 {chunk} 个/批")
             self.status_message.emit(
-                f"已生成 {total_added} 个粒子（总粒子数 {particle_count_after}）")
+                f"已生成 {total_added} 个粒子（总粒子数 {particle_count_after}）"
+                f" · {self._liquid_label(fluid_type)}")
         except Exception as e:
             msg = f"生成粒子失败：{e}"
             print(f"[FAIL] {msg}")
             traceback.print_exc()
             self.status_message.emit(msg)
+
+    def _liquid_label(self, fluid_type: int) -> str:
+        """液体显示名 + 本次实际生效的摩尔浓度（没设过就报默认值）。"""
+        name = FLUID_TYPE_NAMES.get(int(fluid_type), f"{fluid_type} 号液体")
+        molarity = self._molarity_for(int(fluid_type))
+        if molarity is None and liquid_molarity_bounds is not None:
+            try:
+                molarity = liquid_molarity_bounds(int(fluid_type))[0]
+            except KeyError:
+                molarity = None
+        if molarity is None:
+            return name
+        if molarity <= 0.0:
+            return name
+        return f"{name} {molarity:.4g} mol/L"
+
+    @staticmethod
+    def _particle_count_for_mass(grams: float, density_kg_m3: float) -> int:
+        mass_per_particle_g = (
+            float(density_kg_m3) * float(CONFIG.PARTICLE_VOLUME_METERS) * 1000.0)
+        return max(1, int(round(float(grams) / mass_per_particle_g)))
+
+    # 等效晶粒数上限：半径调到 1 µm 时 1 g 食盐会折出 6e10 颗，面积已经到
+    # 平方米量级，再多只是把速率推到"瞬间溶解"，没有物理意义。
+    MAX_GRAINS_PER_CELL = 1.0e12
+
+    @classmethod
+    def _grain_counts_for_radius(cls, substance, cell_moles, radius_m):
+        """按目标等效晶粒半径，把每单元的摩尔数折算成"该单元有几颗晶粒"。
+
+        place_solid 用 (摩尔数, 摩尔质量, 密度, 颗粒数) 反推初始比表面，所以
+        "更小的颗粒 = 更大的表面积 = 溶得更快"只需要改这里的颗粒数。
+        只改反应表面积，不改 3D 里静止颗粒的个数；物理静止边界尺寸仍由
+        SPH 间距决定——但渲染半径会随晶粒半径缩放（见 _solid_visual_radius），
+        用户能看到"研细/换大块"的差别。
+        """
+        density_kg_m3 = float(
+            substances.solid_kinetics(substance.key).density_kg_m3)
+        radius_m = float(radius_m)
+        volume_per_grain = 4.0 / 3.0 * math.pi * radius_m ** 3
+        counts = {}
+        for cell, moles in cell_moles.items():
+            total_volume_m3 = (
+                float(moles) * float(substance.molar_mass) / 1000.0
+                / density_kg_m3)
+            n = int(round(total_volume_m3 / volume_per_grain))
+            counts[int(cell)] = max(1, min(int(cls.MAX_GRAINS_PER_CELL), n))
+        return counts
+
+    @Slot(object, str, float)
+    def place_substance_request(self, position, key: str, moles: float):
+        """在 worker 线程投放物质库选中物质，物理与化学共用同一摩尔数。"""
+        try:
+            substance = substances.substance_by_key(str(key))
+            if not substance.is_placeable:
+                raise RuntimeError(substance.unsupported_reason)
+            moles = float(moles)
+            if not np.isfinite(moles) or moles <= 0.0:
+                raise RuntimeError(f"物质的量必须为正（收到 {moles!r} mol）")
+            if self.coupled_sim is None:
+                raise RuntimeError("化学耦合系统未初始化")
+            if not getattr(self.coupled_sim, "_initialized", False):
+                self.lazy_initialize_simulation()
+
+            mesh_system = self.main_window.mesh_system
+            anchor = np.asarray(position, dtype=np.float64).copy()
+            if anchor.shape != (3,) or not np.isfinite(anchor).all():
+                raise RuntimeError(f"投放位置非法: {anchor!r}")
+            radius = float(CONFIG.PARTICLE_RADIUS)
+            for axis in range(3):
+                anchor[axis] = np.clip(
+                    anchor[axis],
+                    float(mesh_system.boundary_min[axis]) + radius,
+                    float(mesh_system.boundary_max[axis]) - radius)
+            cell = int(self.coupled_sim._position_to_cell_id(
+                anchor.reshape(1, 3))[0])
+            grams = substance.molar_mass * moles
+
+            if substance.phase == substances.PHASE_LIQUID:
+                count = self._particle_count_for_mass(grams, 1000.0)
+                if count > self.SPAWN_MAX_COUNT:
+                    raise RuntimeError(
+                        f"这次液体约需 {count} 个粒子，超过单次上限 "
+                        f"{self.SPAWN_MAX_COUNT}；请减少质量后分次投放")
+                self.add_particles_request(anchor, int(substance.fluid_type), count)
+                return
+
+            if substance.phase == substances.PHASE_SOLID:
+                requested = self._particle_count_for_mass(grams, 2000.0)
+                count = min(requested, 128)
+                capacity = int(mesh_system.capacity())
+                active = int(mesh_system.current_particle_num)
+                if active + count > capacity:
+                    raise RuntimeError(
+                        f"引擎容量不足：现有流体 {active} + 固体 {count} > "
+                        f"可用上限 {capacity}")
+                positions = self._build_lattice_particles(
+                    mesh_system, anchor, count, include_static=True)
+                cells = self.coupled_sim._position_to_cell_id(positions)
+                unique, counts = np.unique(cells, return_counts=True)
+                cell_moles = {
+                    int(c): moles * float(n) / float(count)
+                    for c, n in zip(unique, counts)
+                }
+                self._sync_static_solid_inventories()
+                before = {
+                    int(c): float(self.coupled_sim.solid_moles(
+                        int(c), substance.phase_name).get(
+                            substance.phase_name, 0.0))
+                    for c in unique
+                }
+                pending_before = {
+                    int(c): int(c) in self.coupled_sim._pending_phase_cells
+                    for c in unique
+                }
+                kinetics_before = {
+                    int(c): self.coupled_sim._solid_kinetics[int(c)].get(
+                        substance.phase_name)
+                    for c in unique
+                }
+                # 每颗静止颗粒就是一颗等效晶粒：传给它所在单元的颗粒数，
+                # 收缩球模型才能从"质量 / 密度 / 颗粒数"反推出真实比表面。
+                # 用户设了等效晶粒半径时，改用半径折出来的颗粒数（这才是
+                # "研得越细溶得越快"那条通路）；没设就跟着投放颗粒数走。
+                cell_grains = {
+                    int(c): int(n) for c, n in zip(unique, counts)
+                }
+                grain_radius = float(self.solid_grain_radius_m)
+                if grain_radius > 0.0:
+                    cell_grains = self._grain_counts_for_radius(
+                        substance, cell_moles, grain_radius)
+                self.coupled_sim.place_solid(
+                    substance.phase_name, cell_moles,
+                    cell_grains=cell_grains, substance_key=substance.key)
+                try:
+                    ids = mesh_system.add_static_particles(positions)
+                except Exception:
+                    for c in cell_moles:
+                        inventory = self.coupled_sim._solid_phase_moles[int(c)]
+                        remaining = before[int(c)]
+                        if remaining <= 1.0e-14:
+                            inventory.pop(substance.phase_name, None)
+                        else:
+                            inventory[substance.phase_name] = remaining
+                        # 动力学状态也必须回滚：物理颗粒没加进引擎，
+                        # 库存却留着的话，下一次投放会凭空多出一批晶粒。
+                        state = kinetics_before[int(c)]
+                        if state is None:
+                            self.coupled_sim._solid_kinetics[int(c)].pop(
+                                substance.phase_name, None)
+                        else:
+                            self.coupled_sim._solid_kinetics[int(c)][
+                                substance.phase_name] = state
+                        if pending_before[int(c)]:
+                            self.coupled_sim._pending_phase_cells.add(int(c))
+                        else:
+                            self.coupled_sim._pending_phase_cells.discard(int(c))
+                    raise
+                self._solid_batches.append({
+                    "ids": [int(pid) for pid in ids],
+                    "phase": substance.phase_name,
+                    "cell_by_pid": {
+                        int(pid): int(cell)
+                        for pid, cell in zip(ids, cells)
+                    },
+                    "initial": {
+                        int(c): cell_moles[int(c)]
+                        for c in unique
+                    },
+                    "remaining": {
+                        int(c): cell_moles[int(c)]
+                        for c in unique
+                    },
+                    # 落沙沉降的归属位置/竖直速度（按稳定 id）。渲染与物理移动
+                    # 都以这里的 pos_by_pid 为唯一真源，避免与引擎排序后的行号
+                    # 混淆。初始位置就是点阵投放位置，此时静止不落。
+                    "pos_by_pid": {
+                        int(pid): np.asarray(positions[k], dtype=np.float64).copy()
+                        for k, pid in enumerate(ids)
+                    },
+                    "vel_by_pid": {int(pid): 0.0 for pid in ids},
+                })
+                self._emit_static_solids()
+                grains_note = (
+                    f"等效晶粒半径 {grain_radius * 1000.0:.3g} mm"
+                    if grain_radius > 0.0 else f"静止固体 {count} 粒")
+                self.status_message.emit(
+                    f"已放置 {substance.name} {grams:.3g} g（{moles:.3g} mol），"
+                    f"{grains_note}；水流入所在格后参与反应")
+                return
+
+            if substance.phase == substances.PHASE_GAS:
+                components = {
+                    str(name): moles * float(ratio)
+                    for name, ratio in substance.gas_components if ratio > 0.0
+                }
+                total_moles = sum(components.values(), 0.0)
+                ideal_radius = self._bubble_radius_for_moles(total_moles)
+                surface_y = self._water_surface_y()
+                # 投放点在水下就拆成小泡；理想父泡只用于计算尺寸，不能因它
+                # 顶穿水面而把水下投放误判成空气。
+                underwater = (
+                    surface_y is not None
+                    and float(anchor[1]) < surface_y - 1.0e-9)
+                pieces = self._bubble_piece_count(total_moles)
+
+                self._sync_bubble_inventories()
+                placed_total = self.coupled_sim.place_gas({cell: components})
+                if placed_total <= 0.0:
+                    raise RuntimeError("气相投放没有产生有效库存")
+                if underwater:
+                    children, pieces = self._queue_bubble_cluster(
+                        anchor, cell, components)
+                    self._constrain_bubble_cluster(children, surface_y)
+                    self._bubbles.extend(children)
+                    child_radius = ideal_radius / (pieces ** (1.0 / 3.0))
+                    pending_note = (
+                        f"，其余 {pieces - len(children)} 个将分批生成"
+                        if pieces > len(children) else "")
+                    self.status_message.emit(
+                        f"已放置 {substance.name} {grams:.3g} g"
+                        f"（{moles:.3g} mol），水中生成 {pieces} 个气泡"
+                        f"{pending_note}，单泡半径约 "
+                        f"{child_radius * 1000.0:.1f} mm")
+                else:
+                    self.status_message.emit(
+                        f"已放置 {substance.name} {grams:.3g} g"
+                        f"（{moles:.3g} mol），投放点在空气中，"
+                        "气体散布到空气里（未生成气泡）")
+                self._emit_bubbles()
+                return
+
+            raise RuntimeError(f"未知物质相态: {substance.phase!r}")
+        except Exception as e:
+            msg = f"投放 {key} 失败：{e}"
+            logger.error(msg)
+            self.status_message.emit(msg)
+
+    def _sync_static_solid_inventories(self) -> None:
+        groups = {}
+        for batch in self._solid_batches:
+            phase = str(batch["phase"])
+            for cell in batch["remaining"]:
+                groups.setdefault((int(cell), phase), []).append(batch)
+        for (cell, phase), batches in groups.items():
+            actual = max(0.0, float(self.coupled_sim.solid_moles(
+                cell, phase).get(phase, 0.0)))
+            tracked = sum(
+                max(0.0, float(batch["remaining"][cell]))
+                for batch in batches)
+            if tracked > 1.0e-15:
+                scale = actual / tracked
+                for batch in batches:
+                    batch["remaining"][cell] = max(
+                        0.0, float(batch["remaining"][cell])) * scale
+            elif actual > 1.0e-15:
+                batches[-1]["remaining"][cell] = actual
+            else:
+                for batch in batches:
+                    batch["remaining"][cell] = 0.0
+
+    def _solid_visual_radius(self) -> float:
+        """固体颗粒的渲染半径（模拟单位）。
+
+        自动模式沿用物理粒子半径的 1.35 倍；用户设了等效晶粒半径时，
+        渲染半径跟晶粒半径换算（夹在物理半径的 1/3 ~ 6 倍之间），让
+        "研得细/换大块"在画面上立刻可见，又不至于小到看不见或撑爆视口。
+        """
+        phys = float(CONFIG.PARTICLE_RADIUS)
+        grain_radius_m = float(self.solid_grain_radius_m)
+        if grain_radius_m <= 0.0:
+            return max(phys * 1.35, 0.008)
+        units = grain_radius_m / float(CONFIG.METERS_PER_UNIT)
+        return min(max(units, phys / 3.0), phys * 6.0)
+
+    def _emit_static_solids(self) -> None:
+        """把当前仍然可见的固体位置/半径发给渲染器。
+
+        位置来自本进度的 _solid_batches[...]["pos_by_pid"]（落沙沉降维护的
+        真源），不再从引擎导出集合里取：一方面引擎行号每帧被 counting_sort
+        打乱、与 pid 不对应，另一方面颗粒落下后引擎镜像要等下一帧 sync 才更新，
+        直接用 worker 侧的位置才能让"渲染"和"我们写进物理的坐标"严格一致。
+        """
+        if not self._solid_batches:
+            self.static_solids_updated.emit(
+                np.zeros((0, 3), dtype=np.float32),
+                np.zeros(0, dtype=np.float32))
+            return
+        self._sync_static_solid_inventories()
+        visible_positions = []
+        visible_radii = []
+        base_radius = self._solid_visual_radius()
+        for batch in self._solid_batches:
+            for pid in batch["ids"]:
+                int_pid = int(pid)
+                cell = int(batch["cell_by_pid"][int_pid])
+                remaining = float(batch["remaining"].get(cell, 0.0))
+                initial = float(batch["initial"].get(cell, 0.0))
+                fraction = min(1.0, max(0.0, remaining / max(initial, 1e-30)))
+                if fraction <= 1.0e-8:
+                    continue
+                pos = batch["pos_by_pid"].get(int_pid)
+                if pos is None:
+                    continue
+                visible_positions.append(pos)
+                visible_radii.append(base_radius * float(np.cbrt(fraction)))
+        self.static_solids_updated.emit(
+            np.asarray(visible_positions, dtype=np.float32).reshape(-1, 3),
+            np.asarray(visible_radii, dtype=np.float32))
+
+    @staticmethod
+    def _bubble_radius_for_moles(moles: float) -> float:
+        """由总摩尔数反推理想气体球半径（模拟单位）。"""
+        volume_m3 = max(0.0, float(moles)) * GAS_MOLAR_VOLUME_L / 1000.0
+        radius_m = float(np.cbrt(
+            3.0 * volume_m3 / (4.0 * math.pi)))
+        return radius_m / float(CONFIG.METERS_PER_UNIT)
+
+    def _water_surface_y(self) -> Optional[float]:
+        """流体粒子的最高点；无流体时返回 None（此时不应有气泡）。"""
+        mesh_system = self.main_window.mesh_system
+        n_fluid = int(getattr(mesh_system, "current_particle_num", 0))
+        if n_fluid <= 0:
+            return None
+        ys = np.asarray(
+            mesh_system.particle_positions[:n_fluid, 1], dtype=np.float64)
+        finite = ys[np.isfinite(ys)]
+        if finite.size == 0:
+            return None
+        return float(np.max(finite))
+
+    def _bubble_piece_count(self, moles: float) -> int:
+        radius = self._bubble_radius_for_moles(moles)
+        return max(1, int(math.ceil(
+            (radius / self.BUBBLE_MAX_RADIUS) ** 3)))
+
+    def _make_bubble_cluster(self, anchor: np.ndarray, cell: int,
+                             components: Dict[str, float],
+                             age: float = 0.0, start: int = 0,
+                             limit: Optional[int] = None,
+                             planned_pieces: Optional[int] = None,
+                             piece_components: Optional[Dict[str, float]] = None
+                             ) -> List[Dict]:
+        """把一份气体拆成总摩尔数守恒、单泡不超上限的一簇气泡。"""
+        positive = {
+            str(name): max(0.0, float(moles))
+            for name, moles in components.items()
+            if float(moles) > 0.0
+        }
+        pieces = (self._bubble_piece_count(sum(positive.values(), 0.0))
+                  if planned_pieces is None
+                  else max(1, int(planned_pieces)))
+        if piece_components is None:
+            total = sum(positive.values(), 0.0)
+            if total <= 1.0e-12:
+                return []
+            child_components = {
+                name: moles / float(pieces) for name, moles in positive.items()
+            }
+        else:
+            child_components = {
+                str(name): max(0.0, float(moles))
+                for name, moles in piece_components.items()
+                if float(moles) > 0.0
+            }
+            total = sum(child_components.values(), 0.0) * pieces
+            if total <= 1.0e-12:
+                return []
+        start = max(0, int(start))
+        count = pieces - start
+        if limit is not None:
+            count = min(count, max(0, int(limit)))
+        if count <= 0:
+            return []
+        child_radius = self._bubble_radius_for_moles(total / pieces)
+        anchor = np.asarray(anchor, dtype=np.float64).copy()
+
+        if pieces == 1:
+            positions = [anchor]
+        else:
+            # 斐波那契球面：子泡中心落在"父球半径 - 子泡半径"的球面上，
+            # 所以整簇仍然包络在父球内，不会因拆泡而炸出容器。
+            cluster_radius = max(
+                0.0, self._bubble_radius_for_moles(total) - child_radius)
+            golden_angle = math.pi * (3.0 - math.sqrt(5.0))
+            positions = []
+            for i in range(start, start + count):
+                z = 1.0 - 2.0 * (i + 0.5) / float(pieces)
+                radial = math.sqrt(max(0.0, 1.0 - z * z))
+                theta = golden_angle * i
+                offset = cluster_radius * np.array([
+                    radial * math.cos(theta), z, radial * math.sin(theta)
+                ])
+                positions.append(anchor + offset)
+
+        children = []
+        for position in positions:
+            self._bubble_serial += 1
+            children.append({
+                "position": np.asarray(position, dtype=np.float64).copy(),
+                "radius": child_radius,
+                "cell": int(cell),
+                "components": dict(child_components),
+                "remaining_components": dict(child_components),
+                "age": float(age),
+                "phase": float(self._bubble_serial) * 0.73,
+            })
+        return children
+
+    def _queue_bubble_cluster(self, anchor: np.ndarray, cell: int,
+                              components: Dict[str, float],
+                              age: float = 0.0) -> Tuple[List[Dict], int]:
+        positive = {
+            str(name): max(0.0, float(moles))
+            for name, moles in components.items()
+            if float(moles) > 0.0
+        }
+        pieces = self._bubble_piece_count(sum(positive.values(), 0.0))
+        slots = max(0, self.BUBBLE_ACTIVE_LIMIT - len(self._bubbles))
+        count = min(pieces, self.BUBBLE_BATCH_LIMIT, slots)
+        children = self._make_bubble_cluster(
+            anchor, cell, positive, age=age, limit=count)
+        if count < pieces:
+            self._pending_bubble_clusters.append({
+                "anchor": np.asarray(anchor, dtype=np.float64).copy(),
+                "cell": int(cell),
+                "remaining_components": {
+                    name: moles * (pieces - count) / float(pieces)
+                    for name, moles in positive.items()
+                },
+                "piece_components": {
+                    name: moles / float(pieces)
+                    for name, moles in positive.items()
+                },
+                "age": float(age),
+                "pieces": pieces,
+                "next": count,
+            })
+        return children, pieces
+
+    def _release_pending_bubble_clusters(self, surface_y: float) -> None:
+        while (self._pending_bubble_clusters
+               and len(self._bubbles) < self.BUBBLE_ACTIVE_LIMIT):
+            cluster = self._pending_bubble_clusters[0]
+            slots = self.BUBBLE_ACTIVE_LIMIT - len(self._bubbles)
+            count = min(slots, self.BUBBLE_BATCH_LIMIT,
+                        cluster["pieces"] - cluster["next"])
+            children = self._make_bubble_cluster(
+                cluster["anchor"], cluster["cell"],
+                cluster["remaining_components"], age=cluster["age"],
+                start=cluster["next"], limit=count,
+                planned_pieces=cluster["pieces"],
+                piece_components=cluster["piece_components"])
+            if not children:
+                self._pending_bubble_clusters.pop(0)
+                continue
+            self._constrain_bubble_cluster(children, surface_y)
+            self._bubbles.extend(children)
+            remaining_before = cluster["pieces"] - cluster["next"]
+            cluster["next"] += len(children)
+            remaining_fraction = (
+                (cluster["pieces"] - cluster["next"])
+                / float(remaining_before))
+            for name in cluster["remaining_components"]:
+                cluster["remaining_components"][name] = max(
+                    0.0, cluster["remaining_components"][name]
+                    * remaining_fraction)
+            if cluster["next"] >= cluster["pieces"]:
+                self._pending_bubble_clusters.pop(0)
+
+    def _constrain_bubble_cluster(self, children: List[Dict],
+                                  surface_y: float) -> None:
+        mesh_system = self.main_window.mesh_system
+        minimum_radius = max(float(CONFIG.PARTICLE_RADIUS) * 1.5, 0.008)
+        for child in children:
+            pos = child["position"]
+            radius = max(minimum_radius, float(child["radius"]))
+            pos[0] = float(np.clip(
+                pos[0], mesh_system.boundary_min[0] + radius,
+                mesh_system.boundary_max[0] - radius))
+            pos[2] = float(np.clip(
+                pos[2], mesh_system.boundary_min[2] + radius,
+                mesh_system.boundary_max[2] - radius))
+            pos[1] = min(float(surface_y) - radius - 1.0e-6,
+                         max(float(mesh_system.boundary_min[1]) + radius,
+                             float(pos[1])))
+
+    def _sync_bubble_inventories(self) -> None:
+        groups = {}
+        tracked_gas = list(self._bubbles) + list(
+            self._pending_bubble_clusters)
+        for gas in tracked_gas:
+            cell = int(gas["cell"])
+            for name in gas["remaining_components"]:
+                groups.setdefault((cell, str(name)), []).append(gas)
+        inventories = {}
+        for (cell, name), gas_items in groups.items():
+            if cell not in inventories:
+                inventories[cell] = self.coupled_sim.gas_moles(cell)
+            actual = max(0.0, float(inventories[cell].get(name, 0.0)))
+            tracked = sum(
+                max(0.0, float(gas["remaining_components"][name]))
+                for gas in gas_items)
+            if tracked > 1.0e-15:
+                # 只缩不涨：气泡到水面破散后，单元里会留下"已排到空气中"的
+                # 不可见库存；若强行把它摊回存活气泡，幸存气泡就会无限变大。
+                scale = min(1.0, actual / tracked)
+                for gas in gas_items:
+                    gas["remaining_components"][name] = max(
+                        0.0,
+                        float(gas["remaining_components"][name])) * scale
+                    if "piece_components" in gas:
+                        gas["piece_components"][name] = max(
+                            0.0, float(gas["piece_components"][name])) * scale
+            elif actual <= 1.0e-15:
+                for gas in gas_items:
+                    gas["remaining_components"][name] = 0.0
+                    if "piece_components" in gas:
+                        gas["piece_components"][name] = 0.0
+
+    def _vent_bubble(self, bubble: Dict) -> None:
+        """气泡破散进空气：把它的剩余气体从化学单元库存里正式扣掉。
+
+        不扣的话，气泡到水面消失后气体仍留在单元里，下一帧
+        `_sync_bubble_inventories` 会把它当成"不可见库存"永远滞留在账上。
+        SimpleNamespace 测试替身没有 vent_gas，此时只清气泡账，不碰库存。
+        """
+        vent = getattr(self.coupled_sim, "vent_gas", None)
+        remaining = {
+            str(name): float(moles)
+            for name, moles in bubble["remaining_components"].items()
+            if float(moles) > 0.0
+        }
+        if vent is not None and remaining:
+            vent(int(bubble["cell"]), remaining)
+        for name in list(bubble["remaining_components"]):
+            bubble["remaining_components"][name] = 0.0
+
+    def _bubble_cell_for_position(self, position, fallback: int) -> int:
+        """气泡当前所在化学单元；没有映射能力时保持原单元。"""
+        mapper = getattr(self.coupled_sim, "_position_to_cell_id", None)
+        if mapper is None:
+            return int(fallback)
+        try:
+            cell = int(mapper(
+                np.asarray(position, dtype=np.float64).reshape(1, 3))[0])
+        except Exception as e:
+            logger.warning("气泡单元映射失败，保持原单元 %s: %s", fallback, e)
+            return int(fallback)
+        return cell
+
+    def _push_gas_transfer_areas(self, area_by_cell: Dict[int, float]) -> None:
+        """把可见气泡的液侧表面积交给化学层（m²，物理单位）。
+
+        SimpleNamespace 测试替身没有该接口时直接跳过；真实耦合系统里
+        未列出的单元面积会被清零（没有气泡 = 没有气液界面）。
+        """
+        setter = getattr(self.coupled_sim, "set_gas_transfer_areas", None)
+        if setter is None:
+            return
+        setter({
+            int(cell): float(area)
+            for cell, area in area_by_cell.items() if area > 0.0
+        })
+
+    def _emit_bubbles(self) -> None:
+        self._sync_bubble_inventories()
+        positions = []
+        radii = []
+        area_by_cell: Dict[int, float] = {}
+        meters_per_unit = float(
+            getattr(CONFIG, "METERS_PER_UNIT", 0.1))
+        minimum_radius = max(float(CONFIG.PARTICLE_RADIUS) * 1.5, 0.008)
+        surface_y = self._water_surface_y()
+        submerged = []
+        for bubble in self._bubbles:
+            remaining = sum(bubble["remaining_components"].values())
+            if remaining <= 1.0e-12:
+                continue
+            bubble["radius"] = max(
+                minimum_radius, self._bubble_radius_for_moles(remaining))
+            # 没水或泡顶已露出水面：气体视为已散布进空气，不再渲染气泡。
+            if (surface_y is None
+                    or float(bubble["position"][1]) + bubble["radius"]
+                    >= surface_y + 1.0e-9):
+                self._vent_bubble(bubble)
+                continue
+            submerged.append(bubble)
+            positions.append(bubble["position"])
+            radii.append(bubble["radius"])
+            radius_m = float(bubble["radius"]) * meters_per_unit
+            area = 4.0 * math.pi * radius_m * radius_m
+            cell = int(bubble["cell"])
+            area_by_cell[cell] = area_by_cell.get(cell, 0.0) + area
+        self._bubbles = submerged
+        self._push_gas_transfer_areas(area_by_cell)
+        self.gas_bubbles_updated.emit(
+            np.asarray(positions, dtype=np.float32).reshape(-1, 3),
+            np.asarray(radii, dtype=np.float32))
+
+    def _step_bubbles(self, dt: float) -> None:
+        if dt <= 0.0:
+            self._emit_bubbles()
+            return
+        self._sync_bubble_inventories()
+        surface_y = self._water_surface_y()
+        if surface_y is None:
+            # 没有水就没有气泡；气体库存保留在化学场里，但不渲染成泡泡。
+            self._bubbles = []
+            self._pending_bubble_clusters = []
+            self._emit_bubbles()
+            return
+
+        # 后续气体注入可能让某个气泡长大到上限；先按体积守恒拆成一簇，
+        # 再执行本帧上浮，避免"生成一个巨大的气泡"。
+        expanded = []
+        for bubble in self._bubbles:
+            remaining = sum(bubble["remaining_components"].values())
+            if remaining <= 1.0e-12:
+                continue
+            target = self._bubble_radius_for_moles(remaining)
+            if target > self.BUBBLE_MAX_RADIUS * (1.0 + 1.0e-6):
+                children, _pieces = self._queue_bubble_cluster(
+                    bubble["position"], bubble["cell"],
+                    bubble["remaining_components"], age=bubble["age"])
+                expanded.extend(children)
+            else:
+                expanded.append(bubble)
+        self._bubbles = expanded
+        self._release_pending_bubble_clusters(surface_y)
+
+        mesh_system = self.main_window.mesh_system
+        bmin = np.asarray(mesh_system.boundary_min, dtype=np.float64)
+        bmax = np.asarray(mesh_system.boundary_max, dtype=np.float64)
+        minimum_radius = max(float(CONFIG.PARTICLE_RADIUS) * 1.5, 0.008)
+        survivors = []
+        for bubble in self._bubbles:
+            bubble["age"] += dt
+            pos = bubble["position"]
+            remaining = sum(bubble["remaining_components"].values())
+            if remaining <= 1.0e-12:
+                continue
+            radius = max(minimum_radius,
+                         self._bubble_radius_for_moles(remaining))
+            bubble["radius"] = radius
+            surface_limit = float(surface_y) - radius
+            if float(pos[1]) >= surface_limit - 1.0e-9:
+                # 泡顶抵达水面：破散到空气中，化学库存同步扣减。
+                self._vent_bubble(bubble)
+                continue
+            speed_mps = min(
+                0.65, 0.10 + 1.2 * math.sqrt(
+                    radius * float(CONFIG.METERS_PER_UNIT)))
+            speed = speed_mps / float(CONFIG.METERS_PER_UNIT)
+            pos[1] = min(surface_limit, pos[1] + speed * dt)
+            if pos[1] >= surface_limit - 1.0e-9:
+                # 泡顶抵达水面：破散到空气中，而不是贴在容器顶盖上。
+                self._vent_bubble(bubble)
+                continue
+            wobble = 0.018 * math.sin(bubble["age"] * 3.1 + bubble["phase"])
+            pos[0] = float(np.clip(pos[0] + wobble * dt,
+                                   bmin[0] + radius, bmax[0] - radius))
+            pos[2] = float(np.clip(
+                pos[2] + 0.012 * math.cos(bubble["age"] * 2.7
+                                          + bubble["phase"]) * dt,
+                bmin[2] + radius, bmax[2] - radius))
+            # 上浮跨越化学单元：气泡的气体库存必须跟着它走，否则气体会在
+            # 原单元（可能已无水）被动力学消耗，而它其实在一个新单元里冒泡。
+            new_cell = self._bubble_cell_for_position(
+                pos, int(bubble["cell"]))
+            old_cell = int(bubble["cell"])
+            if new_cell != old_cell:
+                relocate = getattr(
+                    self.coupled_sim, "relocate_gas_inventory", None)
+                if relocate is not None:
+                    relocate([
+                        (str(name), old_cell, new_cell, float(moles))
+                        for name, moles in bubble["remaining_components"].items()
+                        if float(moles) > 0.0
+                    ])
+                bubble["cell"] = new_cell
+            survivors.append(bubble)
+        self._bubbles = survivors
+        self._emit_bubbles()
+
+    def _step_solids(self, dt: float) -> None:
+        """固体"落沙"步：失去支撑的颗粒在重力下沉降，并把新位置同步进物理。
+
+        每一帧做三件事：
+          1. 在 worker 里对存活颗粒做重力 + 支撑 + 堆叠沉降（_settle_solids）；
+          2. 颗粒跨化学单元时同步迁移固相库存，水源变化后才会参与反应；
+          3. 把新位置写进 Taichi 求解器的静止固体边界粒子，让水对落下的颗粒
+             绕流（move_static_particles），然后刷新渲染。
+        没有固体批次时直接返回，不创建任何 kernel/开销。
+        """
+        if not self._solid_batches:
+            return
+        self._sync_static_solid_inventories()
+        if dt > 0.0:
+            self._settle_solids(dt)
+        self._emit_static_solids()
+
+    def _migrate_solid_cell_inventory(self) -> None:
+        """颗粒落到新化学单元后，把对应的固相库存也搬过去。
+
+        化学只对"含粒子的单元"求平衡；库存不跟着固体走时，固体掉进水里
+        后，它的库存仍留在原投放单元（往往在空气中），于是永远不参与反应。
+        这里按每个存活 pid 的新位置重算化学单元，再按 pid 数把该单元的
+        剩余量/初始量按比例拆分到新单元，保持"总摩尔数不变 + 质量分数不变"。
+        """
+        transfers = []
+        for batch in self._solid_batches:
+            pos_map = batch["pos_by_pid"]
+            cell_map = batch["cell_by_pid"]
+            old_remaining = batch["remaining"]
+            old_initial = batch["initial"]
+            phase = str(batch["phase"])
+
+            alive_pids = []
+            alive_old_cells = []
+            for pid in batch["ids"]:
+                int_pid = int(pid)
+                old_cell = int(cell_map[int_pid])
+                remaining = float(old_remaining.get(old_cell, 0.0))
+                initial = float(old_initial.get(old_cell, 0.0))
+                if initial <= 0.0 or remaining / initial <= 1.0e-8:
+                    continue
+                pos = pos_map.get(int_pid)
+                if pos is None:
+                    continue
+                alive_pids.append(int_pid)
+                alive_old_cells.append(old_cell)
+
+            if not alive_pids:
+                batch["remaining"] = {}
+                batch["initial"] = {}
+                continue
+
+            positions = np.asarray(
+                [pos_map[pid] for pid in alive_pids], dtype=np.float64)
+            new_cells = self.coupled_sim._position_to_cell_id(positions)
+            by_old = {}
+            for pid, old_cell, new_cell in zip(
+                    alive_pids, alive_old_cells, new_cells):
+                by_old.setdefault(int(old_cell), []).append(
+                    (int(pid), int(new_cell)))
+
+            new_remaining = {}
+            new_initial = {}
+            for old_cell, items in by_old.items():
+                total = float(len(items))
+                counts = {}
+                for _pid, new_cell in items:
+                    counts[new_cell] = counts.get(new_cell, 0) + 1
+                remaining = float(old_remaining.get(old_cell, 0.0))
+                initial = float(old_initial.get(old_cell, 0.0))
+                for new_cell, count in counts.items():
+                    share = float(count) / total
+                    rem_share = remaining * share
+                    ini_share = initial * share
+                    new_remaining[new_cell] = (
+                        new_remaining.get(new_cell, 0.0) + rem_share)
+                    new_initial[new_cell] = (
+                        new_initial.get(new_cell, 0.0) + ini_share)
+                    if new_cell != old_cell and rem_share > 0.0:
+                        transfers.append(
+                            (phase, old_cell, new_cell, rem_share))
+                for pid, new_cell in items:
+                    cell_map[pid] = new_cell
+
+            batch["remaining"] = new_remaining
+            batch["initial"] = new_initial
+
+        if transfers:
+            self.coupled_sim.relocate_solid_inventory(transfers)
+
+    def _settle_solids(self, dt: float) -> None:
+        """对全部存活固体颗粒做一次竖直沉降。
+
+        模型（"落沙"）：颗粒只沿 y 走、x/z 保持不动（点阵每一列独立），
+        下方有其它存活颗粒或到地板就算被支撑，否则按重力下落、触底即停。
+        这样底层溶解后上层就依次往下塌，而不是悬在原地。
+
+        - 支撑判定：另一颗粒在本颗粒正下方水平距离 < SOLID_SUPPORT_HORIZ×
+          spacing、且其顶面低于本颗粒（按 y 升序处理，下面的一定先结算）。
+          水平阈值 0.8×spacing < spacing，刚好排除同层左右邻（它们间距正好
+          是 spacing），只保留"正上/正下"的竖直堆叠关系。
+        - 竖直速度按重力积分、封顶到 SOLID_TERMINAL_SPEED，落到支撑面即清零。
+          大 dt（多子步）时可能一步跨过好几层，但停靠高度用"支撑面"直接夹住，
+          不会穿透——不依赖扫描碰撞。
+        """
+        mesh_system = self.main_window.mesh_system
+        bmin = np.asarray(mesh_system.boundary_min, dtype=np.float64)
+        bmax = np.asarray(mesh_system.boundary_max, dtype=np.float64)
+        spacing = float(getattr(mesh_system, 'particle_spacing',
+                                CONFIG.PARTICLE_SPACING))
+        radius = float(CONFIG.PARTICLE_RADIUS)
+        floor_y = float(bmin[1]) + self.SPAWN_CLEARANCE * radius
+        min_y = float(bmin[1]) + radius
+        top_limit = float(bmax[1]) - radius
+        horiz2 = (self.SOLID_SUPPORT_HORIZ * spacing) ** 2
+        # 已溶解颗粒的"坟场"：挪到域外一拳的角落。网格会把它们钳进边角单元，
+        # 但它到任何水的距离都远大于支撑半径，于是完全不参与邻域求和。这样做
+        # 是为了防止上层的存活颗粒落到"已死颗粒的原位"时两者边界粒子重合，
+        # 让附近水的边界密度虚高一倍、无端乱跳。
+        grave = bmin - 0.5
+
+        moves = {}            # pid -> 新世界坐标（活颗粒沉降 + 死颗粒下葬）
+        grains = []
+        for batch in self._solid_batches:
+            pos_map = batch["pos_by_pid"]
+            vel_map = batch["vel_by_pid"]
+            for pid in batch["ids"]:
+                int_pid = int(pid)
+                cell = int(batch["cell_by_pid"][int_pid])
+                remaining = float(batch["remaining"].get(cell, 0.0))
+                initial = float(batch["initial"].get(cell, 0.0))
+                if remaining / max(initial, 1e-30) <= 1.0e-8:
+                    cur = pos_map.get(int_pid)
+                    if cur is None or not np.allclose(cur, grave, atol=1e-6):
+                        pos_map[int_pid] = grave.copy()
+                        moves[int_pid] = grave
+                    continue
+                grains.append([batch, int_pid, cell,
+                               float(vel_map.get(int_pid, 0.0))])
+
+        if grains:
+            # 按当前 y 升序，保证每颗颗粒结算支撑时，正下方那颗都已算完。
+            grains.sort(key=lambda g: g[0]["pos_by_pid"][g[1]][1])
+            g_acc = float(CONFIG.GRAVITY)
+            term = self.SOLID_TERMINAL_SPEED
+            settled = []          # [(x, z, center_y)] 已结算的存活颗粒
+            for batch, int_pid, cell, vy in grains:
+                pos = batch["pos_by_pid"][int_pid]
+                x = float(pos[0])
+                y = float(pos[1])
+                z = float(pos[2])
+                rest_y = floor_y
+                for sx, sz, sy in settled:
+                    if (x - sx) ** 2 + (z - sz) ** 2 < horiz2:
+                        cand = sy + spacing
+                        # 只认"顶面不高于本颗粒当前y"的支撑：正常点阵里正下方
+                        # 那颗的顶面正好等于本颗粒 y（等于放行），下落中的更低
+                        # （放行）；但若两颗粒当前同高（异常重合），其顶面会在
+                        # 本颗粒之上，此时不能把它往上顶，直接忽略。
+                        if cand > rest_y and cand <= y + 1.0e-6:
+                            rest_y = cand
+                vy -= g_acc * dt
+                if vy < -term:
+                    vy = -term
+                new_y = y + vy * dt
+                if new_y < rest_y:
+                    new_y = rest_y
+                    vy = 0.0
+                if new_y < min_y:
+                    new_y = min_y
+                    vy = 0.0
+                if new_y > top_limit:
+                    new_y = top_limit
+                    vy = 0.0
+                if abs(new_y - y) > 1.0e-9:
+                    new_pos = np.array([x, new_y, z], dtype=np.float64)
+                    batch["pos_by_pid"][int_pid] = new_pos
+                    moves[int_pid] = new_pos
+                batch["vel_by_pid"][int_pid] = vy
+                settled.append((x, z, new_y))
+
+        if moves:
+            if not hasattr(mesh_system, 'move_static_particles'):
+                raise RuntimeError(
+                    "当前物理后端不支持移动静止固体边界粒子"
+                    "（落沙沉降需要 Taichi 后端）。")
+            mesh_system.move_static_particles(moves)
+
+        # 位置已经定稿：把随之下沉的固相库存从旧单元搬到新单元。
+        # 即使本帧没有位移也走一次，保证 cell_by_pid 始终对应当前位置。
+        self._migrate_solid_cell_inventory()
 
     # ------------------------------------------------------------------
     # 粒子生成：指定数量的近立方点阵 + 就地堆叠
@@ -779,6 +1844,21 @@ class SimulationWorker(QObject):
     # 喷泉。实测 13500 粒子、底面贴地出生：max|v|=16.5 m/s、maxY 顶到 2.39 m
     # 的盒盖、3000 帧里 2294 帧超速；底面抬到 h=4r 后 maxY 0.19 m。
     SPAWN_CLEARANCE = 4.0    # 出生底面离地板的最小高度（以半径为单位的 h）
+
+    # 超限按体积守恒拆簇；单帧/活跃数量仅用于有界分批释放。
+    # 1 unit = 0.1 m，所以 0.06 unit ≈ 6 mm 半径（直径约 1.2 cm）。
+    BUBBLE_MAX_RADIUS = 0.06
+    BUBBLE_BATCH_LIMIT = 256
+    BUBBLE_ACTIVE_LIMIT = 1024
+
+    # 固体"落沙"沉降参数（模拟单位：1 unit = METERS_PER_UNIT 米）。
+    # 重力在 _settle_solids 里运行时读 CONFIG.GRAVITY（≈98.1 unit/s²，与物理
+    # 引擎同款）；下落速度封顶到 0.3 m/s 左右，呈现固体块在水里缓慢下沉、
+    # 而非自由落体的观感。这些常量刻意不碰 CONFIG，免得 CONFIG 导入失败时
+    # 类定义期就 NameError、把整个 GUI 模块带崩。
+    SOLID_TERMINAL_SPEED = 3.0        # unit/s ≈ 0.3 m/s
+    # 支撑的水平作用范围（以 spacing 为单位，< 1 以排除同层左右邻）。
+    SOLID_SUPPORT_HORIZ = 0.8
 
     # 侧墙安全间距。实测（Taichi/Akinci2012 边界粒子，+x 墙层在 x=0.78，
     # 静止密度 1000、容器中心孤立粒子 254）出生密度随"到墙粒子层的距离"
@@ -843,7 +1923,8 @@ class SimulationWorker(QObject):
 
     def _build_lattice_particles(self, mesh_system, anchor: np.ndarray,
                                  count: int,
-                                 n_xy: Optional[int] = None) -> np.ndarray:
+                                 n_xy: Optional[int] = None,
+                                 include_static: bool = False) -> np.ndarray:
         """在 anchor 处生成恰好 count 个粒子（间距 2r 的点阵），返回坐标。
 
         落点规则：
@@ -887,6 +1968,12 @@ class SimulationWorker(QObject):
 
         n = int(getattr(mesh_system, 'current_particle_num', 0))
         pos = mesh_system.particle_positions[:n] if n > 0 else None
+        if include_static:
+            n_static = int(getattr(mesh_system, 'static_particle_count', 0))
+            if n_static > 0:
+                static_pos = mesh_system.static_particle_positions[:n_static]
+                pos = (static_pos if pos is None else
+                       np.concatenate((pos, static_pos), axis=0))
         if pos is not None:
             # 引擎缓冲是 float32；只取 x/z 做足迹筛选、y 做最大值，
             # 不整块转 float64（1M 粒子时要多分配 24 MB）。
@@ -933,6 +2020,18 @@ class SimulationWorker(QObject):
         lattice[:, 2] = np.clip(lattice[:, 2], bmin[2] + margin, bmax[2] - margin)
         return lattice.astype(np.float32)
 
+class MolaritySpinBox(QDoubleSpinBox):
+    """浓度输入框：按 8 位小数校验（能输入 1e-8 级的稀溶液），显示时去掉尾随零。
+
+    只显示纯小数、不用科学计数法——QDoubleValidator 走 StandardNotation，
+    "1e-8" 这种文本会被判为 Invalid，键盘上下步进就失效了。
+    """
+
+    def textFromValue(self, value: float) -> str:  # noqa: N802 (Qt 命名)
+        text = f"{float(value):.8f}".rstrip("0").rstrip(".")
+        return text if text else "0"
+
+
 class CoupledSimulationMainWindow(QMainWindow):
     """化学-物理耦合仿真主窗口"""
 
@@ -943,8 +2042,25 @@ class CoupledSimulationMainWindow(QMainWindow):
     worker_stop_requested = Signal()
     worker_speed_requested = Signal(float)
     worker_substeps_requested = Signal(int)
+    worker_kinetics_scale_requested = Signal(float)
+    worker_chem_ratio_requested = Signal(int)
+    worker_chem_dt_requested = Signal(float)
+    worker_chem_real_time_requested = Signal(bool)
+    worker_liquid_concentration_requested = Signal(int, float)
+    worker_grain_radius_requested = Signal(float)
     worker_field_kind_requested = Signal(str)
+    worker_field_amount_requested = Signal(bool)
+    worker_particle_field_requested = Signal(str)
+    worker_particle_scale_requested = Signal(bool)
     worker_cleanup_requested = Signal()
+
+    # 浓度滑块：对数刻度，整条跨 6 个数量级（稀端到浓端），输入框允许手输
+    # 到 1e-8 mol/L 这种比滑块最稀端还低的值。
+    CONC_SLIDER_STEPS = 1000
+    CONC_SLIDER_DECADES = 6.0
+    CONC_DECIMALS = 8
+    # 固体晶粒半径（毫米）：0 = 按投放的静止颗粒数自动取
+    GRAIN_RADIUS_MAX_MM = 50.0
 
     def __init__(self):
         super().__init__()
@@ -960,8 +2076,25 @@ class CoupledSimulationMainWindow(QMainWindow):
         # 化学-物理耦合相关
         self.enable_ph_color_rendering = True  # 是否启用pH颜色渲染
         self.last_ph_data = None  # 缓存最后的pH数据
-        self._physics_substeps = 3
-        self._debug_defaults = []
+        self.last_particle_field = None
+        self.particle_field = "ph"
+        self.particle_log_scale = True
+        self.field_amount = False
+        self._physics_substeps = 4
+        # 动力学加速倍率（只乘在溶解/传质速率上；1.0 = 真实化学时间）
+        self._kinetics_time_scale = 1.0
+        # 化学步设置：默认值与 CoupledSimulation 真实默认值一致
+        self._chem_step_ratio = CHEM_STEP_RATIO
+        self._chem_dt = DEFAULT_CHEM_DT
+        # 化学时间口径开关：True = 每步推进真实经过的秒数（默认，用户裁决）
+        self._chem_real_time = True
+        # 界面侧的液体浓度与固体晶粒半径（worker 同名状态的镜像，worker 重建后补发）。
+        # 浓度表里缺席 = 没调过 = 用 phreeqc_config 的默认浓度。
+        self._liquid_molarity: Dict[int, float] = {}
+        self._grain_radius_mm = 0.0
+        # 浓度控件当前对应的液体类型与其刻度范围（默认, 上限, 滑块下限）
+        self._conc_fluid: Optional[int] = None
+        self._conc_bounds: Tuple[float, float, float] = (0.0, 0.0, 0.0)
         
         # PHREEQCRM配置
         self.rm = None  # PHREEQCRM实例
@@ -1106,9 +2239,11 @@ class CoupledSimulationMainWindow(QMainWindow):
             splitter.setStretchFactor(1, 0)
             splitter.setSizes([1200, 200])
         
-        # 实时调试面板（可拖动/关闭，不影响主布局）
+        # 右侧物质库：按固 / 液 / 气分组，替代原来的实时调试面板。
         if MODULAR_MESH_AVAILABLE:
-            self.create_debug_dock()
+            self.create_substance_dock()
+            if hasattr(self, 'opengl_widget'):
+                self._apply_substance_selection()
 
         # 状态栏
         self.status_bar = self.statusBar()
@@ -1122,157 +2257,231 @@ class CoupledSimulationMainWindow(QMainWindow):
         if combo is not None:
             self.on_scenario_changed(combo.currentText())
     
-    def create_debug_dock(self):
-        """实时调试面板：滑块即改即生效，用来现场微调水的外观与流速。
-
-        做成 QDockWidget 而不是 tab：调参要一边看水一边拖，dock 能浮在
-        3D 视口旁边，关掉也不影响主界面。渲染参数下一帧生效；物理子步
-        通过排队信号发给 worker，下一 tick 生效。
-        """
-        dock = QDockWidget("实时调试（粒子 / 水面）", self)
-        dock.setObjectName("realtime_debug_dock")
+    def create_substance_dock(self):
+        """创建按形态分组的高中常见物质库。"""
+        dock = QDockWidget("物质库（点击选择，再点烧杯投放）", self)
+        dock.setObjectName("substance_library_dock")
         dock.setAllowedAreas(Qt.LeftDockWidgetArea | Qt.RightDockWidgetArea)
+        dock.setMinimumWidth(340)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
-        scroll.setMinimumWidth(300)
         inner = QWidget()
         layout = QVBoxLayout(inner)
         layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(6)
 
-        hint = QLabel("拖动即生效；「恢复默认」一键回到初始值。"
-                      "觉得水太稠：调小「表面平滑」和「粒子显示半径」，"
-                      "调大「物理子步/帧」。")
+        hint = QLabel("先在下方选择物质并设定数量，再到 3D 烧杯内左键单击投放；"
+                      "右键拖拽旋转，滚轮缩放。")
         hint.setWordWrap(True)
-        hint.setStyleSheet("color:#9e9e9e; font-size:10px;")
+        hint.setStyleSheet("color:#bdbdbd; font-size:10px;")
         layout.addWidget(hint)
 
-        render_group = QGroupBox("渲染 / 水面")
-        rg = QVBoxLayout(render_group)
-        rg.setSpacing(4)
-        self._debug_slider(
-            rg, "粒子显示半径 (m)", 0.001, 0.20,
-            CONFIG.SSFR_PARTICLE_RADIUS_WORLD, 0.001,
-            self._render_setter("ssfr_particle_radius_world"))
-        self._debug_slider(
-            rg, "表面平滑 σxy", 0.5, 16.0, CONFIG.SSFR_BLUR_SIGMA, 0.1,
-            self._render_setter("ssfr_blur_sigma"))
-        self._debug_slider(
-            rg, "深度平滑 σz (m)", 0.005, 0.60, CONFIG.SSFR_DEPTH_SIGMA, 0.005,
-            self._render_setter("ssfr_depth_sigma"))
-        self._debug_slider(
-            rg, "平滑迭代次数", 1, 8, len(CONFIG.SSFR_FILTER_INTERVALS), 1,
-            self._filter_iterations_setter(), "{:.0f}")
-        self._debug_slider(
-            rg, "水面基础透明度", 0.0, 0.30, CONFIG.ALPHA_BASE, 0.005,
-            self._config_setter("ALPHA_BASE"))
-        self._debug_slider(
-            rg, "pH 染色强度", 0.0, 1.0, 0.35, 0.01,
-            self._render_setter("particle_tint"))
-        self._debug_slider(
-            rg, "焦散强度", 0.0, 1.0, CONFIG.CAUSTIC_STRENGTH, 0.01,
-            self._config_setter("CAUSTIC_STRENGTH"))
-        self._debug_slider(
-            rg, "高光锐度", 20, 300, CONFIG.SPEC_POWER, 1,
-            self._config_setter("SPEC_POWER"), "{:.0f}")
-        self._debug_slider(
-            rg, "菲涅尔幂次", 1.0, 16.0, CONFIG.FRESNEL_POWER, 0.1,
-            self._config_setter("FRESNEL_POWER"))
-        layout.addWidget(render_group)
+        self.substance_tabs = QTabWidget()
+        self._substance_lists = {}
+        for phase in (substances.PHASE_SOLID, substances.PHASE_LIQUID,
+                      substances.PHASE_GAS):
+            list_widget = QListWidget()
+            list_widget.setSelectionMode(QListWidget.SingleSelection)
+            list_widget.setMinimumHeight(190)
+            for substance in substances.substances_by_phase(phase):
+                item = QListWidgetItem(
+                    f"{substance.name}  {substance.formula}")
+                item.setData(Qt.UserRole, substance.key)
+                capability = substances.CAPABILITY_LABELS[substance.capability]
+                detail = f"{capability}"
+                if substance.note:
+                    detail += f"\n{substance.note}"
+                if not substance.is_placeable:
+                    detail += f"\n禁用原因：{substance.unsupported_reason}"
+                    item.setFlags(item.flags() & ~Qt.ItemIsEnabled)
+                item.setToolTip(detail)
+                list_widget.addItem(item)
+            list_widget.currentItemChanged.connect(self._on_substance_selected)
+            self._substance_lists[phase] = list_widget
+            self.substance_tabs.addTab(
+                list_widget, substances.PHASE_NAMES[phase])
+        self.substance_tabs.currentChanged.connect(self._on_substance_tab_changed)
+        layout.addWidget(self.substance_tabs)
 
-        physics_group = QGroupBox("物理 / 流速")
-        pg = QVBoxLayout(physics_group)
-        pg.setSpacing(4)
-        self._debug_slider(
-            pg, "物理子步/帧", 1, 8, self._physics_substeps, 1,
-            self._set_physics_substeps, "{:.0f}")
-        layout.addWidget(physics_group)
+        self.substance_name_label = QLabel("水  H₂O")
+        self.substance_name_label.setStyleSheet(
+            "color:#4fc3f7; font-size:13px; font-weight:bold;")
+        self.substance_name_label.setWordWrap(True)
+        layout.addWidget(self.substance_name_label)
+        self.substance_capability_label = QLabel()
+        self.substance_capability_label.setWordWrap(True)
+        self.substance_capability_label.setStyleSheet(
+            "color:#dddddd; font-size:10px;")
+        layout.addWidget(self.substance_capability_label)
 
-        reset_btn = QPushButton("恢复默认")
-        reset_btn.clicked.connect(self._reset_debug_sliders)
-        layout.addWidget(reset_btn)
+        quantity_group = QGroupBox("每次投放数量")
+        quantity_layout = QVBoxLayout(quantity_group)
+        grams_row = QHBoxLayout()
+        grams_row.addWidget(QLabel("质量"))
+        self.substance_grams_spin = QDoubleSpinBox()
+        self.substance_grams_spin.setRange(1.0e-6, 1.0e6)
+        self.substance_grams_spin.setDecimals(6)
+        self.substance_grams_spin.setSuffix(" g")
+        self.substance_grams_spin.setValue(1.0)
+        self.substance_grams_spin.valueChanged.connect(self._on_grams_changed)
+        grams_row.addWidget(self.substance_grams_spin, 1)
+        quantity_layout.addLayout(grams_row)
+
+        moles_row = QHBoxLayout()
+        moles_row.addWidget(QLabel("物质的量"))
+        self.substance_moles_spin = QDoubleSpinBox()
+        self.substance_moles_spin.setRange(1.0e-12, 1.0e6)
+        self.substance_moles_spin.setDecimals(12)
+        self.substance_moles_spin.setSuffix(" mol")
+        self.substance_moles_spin.valueChanged.connect(self._on_moles_changed)
+        moles_row.addWidget(self.substance_moles_spin, 1)
+        quantity_layout.addLayout(moles_row)
+
+        grain_row = QHBoxLayout()
+        grain_row.addWidget(QLabel("反应晶粒半径"))
+        self.grain_radius_spin = QDoubleSpinBox()
+        self.grain_radius_spin.setRange(0.0, self.GRAIN_RADIUS_MAX_MM)
+        self.grain_radius_spin.setDecimals(3)
+        self.grain_radius_spin.setSingleStep(0.05)
+        self.grain_radius_spin.setSuffix(" mm")
+        self.grain_radius_spin.setSpecialValueText("自动（每静止颗粒算 1 颗晶粒）")
+        self.grain_radius_spin.setValue(0.0)
+        self.grain_radius_spin.setToolTip(
+            "把这次投放的固体质量拆成多大的一颗颗反应晶粒。\n"
+            "溶解速率 ∝ 晶粒总表面积，所以半径越小溶得越快：0.1 mm 相当于细粉，\n"
+            "5 mm 相当于块状。0（自动）= 每个可见的静止颗粒算一颗晶粒。\n"
+            "3D 里固体颗粒的显示大小也会跟着这个半径缩放；\n"
+            "物理静止边界粒子尺寸仍由 SPH 间距决定（改了会让水穿模）。\n"
+            "之前投放的固体也会立即按新半径重画。")
+        self.grain_radius_spin.valueChanged.connect(self.on_grain_radius_changed)
+        grain_row.addWidget(self.grain_radius_spin, 1)
+        quantity_layout.addLayout(grain_row)
+
+        preset_row = QHBoxLayout()
+        for grams in (0.1, 1.0, 5.0):
+            button = QPushButton(f"{grams:g} g")
+            button.clicked.connect(
+                lambda _checked=False, value=grams:
+                self.substance_grams_spin.setValue(value))
+            preset_row.addWidget(button)
+        quantity_layout.addLayout(preset_row)
+        layout.addWidget(quantity_group)
+        # 液体浓度控件跟着物质库留在右栏，3D 视口保持全高。
+        layout.addWidget(self.create_concentration_group())
+
+        model_note = QLabel(
+            "模型说明：固体按平衡相反应，视觉上为静止边界粒子；"
+            "溶解后显示会缩小/消失，但静态物理边界仍保留。"
+            "气体库存由 PHREEQC 计算，气泡按 25℃、1 atm 理想气体估算，"
+            "上升动画不拖动化学网格。标为“近似/换算/不支持”的物质已明确标注。")
+        model_note.setWordWrap(True)
+        model_note.setStyleSheet("color:#9e9e9e; font-size:9px;")
+        layout.addWidget(model_note)
         layout.addStretch(1)
 
         scroll.setWidget(inner)
         dock.setWidget(scroll)
         self.addDockWidget(Qt.RightDockWidgetArea, dock)
-        self._debug_dock = dock
+        self.substance_dock = dock
+        self.selected_substance_key = "water"
+        self._selected_substance = substances.substance_by_key("water")
+        self._quantity_updating = False
+        self._select_substance_by_key("water")
         return dock
 
-    def _debug_slider(self, layout, title, minimum, maximum, default, step,
-                      on_change, fmt="{:.3f}"):
-        """一行调试滑块：标题 + 当前值 + 滑块，valueChanged 直接回调。"""
-        row = QWidget()
-        vbox = QVBoxLayout(row)
-        vbox.setContentsMargins(0, 0, 0, 0)
-        vbox.setSpacing(1)
+    def _on_substance_tab_changed(self, index: int):
+        phase = (substances.PHASE_SOLID, substances.PHASE_LIQUID,
+                 substances.PHASE_GAS)[index]
+        list_widget = self._substance_lists[phase]
+        item = list_widget.currentItem()
+        if item is None or not (item.flags() & Qt.ItemIsEnabled):
+            item = next(
+                (list_widget.item(row) for row in range(list_widget.count())
+                 if list_widget.item(row).flags() & Qt.ItemIsEnabled),
+                None)
+        if item is None:
+            return
+        with QSignalBlocker(list_widget):
+            list_widget.setCurrentItem(item)
+        self._on_substance_selected(item)
 
-        head = QHBoxLayout()
-        head.setContentsMargins(0, 0, 0, 0)
-        name = QLabel(title)
-        name.setStyleSheet("color:#dddddd; font-size:10px;")
-        value_label = QLabel(fmt.format(default))
-        value_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        value_label.setStyleSheet("color:#4fc3f7; font-size:10px;")
-        head.addWidget(name)
-        head.addStretch(1)
-        head.addWidget(value_label)
+    def _select_substance_by_key(self, key: str):
+        substance = substances.substance_by_key(str(key))
+        if not substance.is_placeable:
+            return
+        phase_index = (substances.PHASE_SOLID, substances.PHASE_LIQUID,
+                       substances.PHASE_GAS).index(substance.phase)
+        with QSignalBlocker(self.substance_tabs):
+            self.substance_tabs.setCurrentIndex(phase_index)
+        list_widget = self._substance_lists[substance.phase]
+        for row in range(list_widget.count()):
+            item = list_widget.item(row)
+            if item.data(Qt.UserRole) == substance.key:
+                with QSignalBlocker(list_widget):
+                    list_widget.setCurrentItem(item)
+                self._on_substance_selected(item)
+                return
 
-        scale = max(1, int(round(1.0 / step)))
-        slider = QSlider(Qt.Horizontal)
-        slider.setRange(int(round(minimum * scale)), int(round(maximum * scale)))
-        slider.setPageStep(1)
-        slider.setValue(int(round(default * scale)))
+    def _on_substance_selected(self, item):
+        if item is None or not (item.flags() & Qt.ItemIsEnabled):
+            return
+        substance = substances.substance_by_key(str(item.data(Qt.UserRole)))
+        self.selected_substance_key = substance.key
+        self._selected_substance = substance
+        default_grams = 0.01 if substance.phase == substances.PHASE_GAS else 1.0
+        self._quantity_updating = True
+        try:
+            self.substance_grams_spin.setValue(default_grams)
+            moles = substances.moles_from_grams(
+                substance.key, default_grams)
+            self.substance_moles_spin.setValue(moles)
+        finally:
+            self._quantity_updating = False
+        self._apply_substance_selection()
 
-        def _changed(iv):
-            v = iv / float(scale)
-            value_label.setText(fmt.format(v))
-            try:
-                on_change(v)
-            except Exception as e:
-                logger.warning(f"调试滑块「{title}」应用失败: {e}")
+    def _on_grams_changed(self, grams: float):
+        if self._quantity_updating or self._selected_substance is None:
+            return
+        moles = substances.moles_from_grams(
+            self.selected_substance_key, float(grams))
+        self._quantity_updating = True
+        try:
+            self.substance_moles_spin.setValue(moles)
+        finally:
+            self._quantity_updating = False
+        self._apply_substance_selection()
 
-        slider.valueChanged.connect(_changed)
-        vbox.addLayout(head)
-        vbox.addWidget(slider)
-        layout.addWidget(row)
-        self._debug_defaults.append((slider, int(round(default * scale))))
-        return slider
+    def _on_moles_changed(self, moles: float):
+        if self._quantity_updating or self._selected_substance is None:
+            return
+        grams = substances.grams_from_moles(
+            self.selected_substance_key, float(moles))
+        self._quantity_updating = True
+        try:
+            self.substance_grams_spin.setValue(grams)
+        finally:
+            self._quantity_updating = False
+        self._apply_substance_selection()
 
-    def _render_setter(self, attr):
-        def setter(v):
-            if getattr(self, 'opengl_renderer', None) is not None:
-                setattr(self.opengl_renderer, attr, v)
-                if getattr(self, 'opengl_widget', None) is not None:
-                    self.opengl_widget.update()
-        return setter
-
-    def _config_setter(self, attr):
-        def setter(v):
-            setattr(CONFIG, attr, v)
-            if getattr(self, 'opengl_widget', None) is not None:
-                self.opengl_widget.update()
-        return setter
-
-    def _filter_iterations_setter(self):
-        def setter(v):
-            n = max(1, min(8, int(round(v))))
-            intervals = [1, 1, 2, 2, 4, 4, 8, 8][:n]
-            if getattr(self, 'opengl_renderer', None) is not None:
-                self.opengl_renderer.ssfr_filter_intervals = intervals
-                if getattr(self, 'opengl_widget', None) is not None:
-                    self.opengl_widget.update()
-        return setter
-
-    def _set_physics_substeps(self, v):
-        self._physics_substeps = max(1, min(8, int(round(v))))
-        if self.simulation_worker is not None:
-            self.worker_substeps_requested.emit(self._physics_substeps)
-
-    def _reset_debug_sliders(self):
-        for slider, default in self._debug_defaults:
-            slider.setValue(default)
+    def _apply_substance_selection(self):
+        substance = getattr(self, '_selected_substance', None)
+        if substance is None:
+            return
+        capability = substances.CAPABILITY_LABELS[substance.capability]
+        self.substance_name_label.setText(
+            f"{substance.name}  {substance.formula}")
+        detail = capability
+        if substance.note:
+            detail += f"\n{substance.note}"
+        self.substance_capability_label.setText(detail)
+        # 晶粒半径只对固体有意义（液体/气体没有"反应表面积"这个量）
+        if hasattr(self, 'grain_radius_spin'):
+            self.grain_radius_spin.setEnabled(
+                substance.phase == substances.PHASE_SOLID)
+        if hasattr(self, 'opengl_widget'):
+            self.opengl_widget.set_substance_selection(
+                substance.key, float(self.substance_moles_spin.value()))
 
     def create_left_panel(self) -> QWidget:
         """创建左侧面板"""
@@ -1487,16 +2696,57 @@ class CoupledSimulationMainWindow(QMainWindow):
         chem_step_layout.addWidget(QLabel("化学步频率:"), 0, 0)
         self.chem_step_ratio = QSpinBox()
         self.chem_step_ratio.setRange(1, 10)
-        self.chem_step_ratio.setValue(2)
+        self.chem_step_ratio.setValue(int(self._chem_step_ratio))
         self.chem_step_ratio.setToolTip("每N帧物理步执行一次化学步")
+        self.chem_step_ratio.valueChanged.connect(
+            self.on_chem_step_ratio_changed)
         chem_step_layout.addWidget(self.chem_step_ratio, 0, 1)
         
-        chem_step_layout.addWidget(QLabel("化学时间步长(秒):"), 1, 0)
+        chem_step_layout.addWidget(QLabel("化学时间步长(秒, 手动):"), 1, 0)
         self.chem_dt_spinbox = QDoubleSpinBox()
-        self.chem_dt_spinbox.setRange(1.0, 86400.0)
-        self.chem_dt_spinbox.setValue(3600.0)  # 1小时
+        self.chem_dt_spinbox.setRange(0.001, 86400.0)
+        self.chem_dt_spinbox.setDecimals(3)
+        self.chem_dt_spinbox.setValue(float(self._chem_dt))
         self.chem_dt_spinbox.setSuffix(" s")
+        self.chem_dt_spinbox.setToolTip(
+            "关掉下面那个\"化学时间＝真实时间\"开关后才用这个固定步长。\n"
+            "自动模式下它只作为第一帧化学步的兜底值。")
+        self.chem_dt_spinbox.valueChanged.connect(self.on_chem_dt_changed)
         chem_step_layout.addWidget(self.chem_dt_spinbox, 1, 1)
+
+        # 化学时间口径：默认按真实墙钟推进（用户裁决"化学改成实际时间"）。
+        self.chem_real_time_check = QCheckBox("化学时间＝真实时间（自动）")
+        self.chem_real_time_check.setChecked(bool(self._chem_real_time))
+        self.chem_real_time_check.setToolTip(
+            "勾选：每次化学步推进\"距上次化学步真实过了多少秒\"，所以化学时间和\n"
+            "你看的时间一致，换机器、改粒子数、改化学步频率都不会改变化学快慢。\n"
+            "实测定长 0.067 s 在轻负载下会跑到 19.4 步/s（化学时间 = 墙钟 1.30 倍），\n"
+            "固定步长跟不上，所以默认走自动。\n"
+            "取消勾选：改用上面的固定步长，便于复现实验。")
+        self.chem_real_time_check.toggled.connect(self.on_chem_real_time_toggled)
+        chem_step_layout.addWidget(self.chem_real_time_check, 2, 0, 1, 2)
+
+        self.chem_dt_auto_label = QLabel("自动值: 等待仿真运行")
+        self.chem_dt_auto_label.setStyleSheet("color: #9e9e9e; font-size: 9px;")
+        chem_step_layout.addWidget(self.chem_dt_auto_label, 3, 0, 1, 2)
+
+        # 溶解/传质加速倍率：只乘在动力学速率上，不动 PHREEQC 平衡。
+        chem_step_layout.addWidget(QLabel("溶解/传质倍率:"), 4, 0)
+        self.kinetics_scale_spinbox = QDoubleSpinBox()
+        self.kinetics_scale_spinbox.setRange(0.1, 1000.0)
+        self.kinetics_scale_spinbox.setDecimals(2)
+        self.kinetics_scale_spinbox.setValue(
+            float(self._kinetics_time_scale))
+        self.kinetics_scale_spinbox.setSuffix(" ×")
+        self.kinetics_scale_spinbox.setToolTip(
+            "只加速固相溶解与气泡传质（1× = 真实化学时间，1000× = 演示加速）；"
+            "不改变 PHREEQC 的平衡计算。误差目标是主场景约 2× 以内。")
+        self.kinetics_scale_spinbox.valueChanged.connect(
+            self.on_kinetics_scale_changed)
+        chem_step_layout.addWidget(self.kinetics_scale_spinbox, 4, 1)
+
+        # 自动模式下手动步长不参与计算，禁用以免看起来像还在生效
+        self.chem_dt_spinbox.setEnabled(not self._chem_real_time)
         
         chem_step_group.setLayout(chem_step_layout)
         layout.addWidget(chem_step_group)
@@ -1516,21 +2766,231 @@ class CoupledSimulationMainWindow(QMainWindow):
         layout.addStretch()
         return widget
     
+    def on_kinetics_scale_changed(self, value: float) -> None:
+        """把溶解/传质倍率排队发给 worker；仿真中立即生效。"""
+        self._kinetics_time_scale = max(0.1, float(value))
+        self.worker_kinetics_scale_requested.emit(self._kinetics_time_scale)
+
+    def on_chem_step_ratio_changed(self, value: int) -> None:
+        self._chem_step_ratio = max(1, int(value))
+        self.worker_chem_ratio_requested.emit(self._chem_step_ratio)
+
+    def on_chem_dt_changed(self, value: float) -> None:
+        self._chem_dt = max(1.0e-3, float(value))
+        self.worker_chem_dt_requested.emit(self._chem_dt)
+
+    def on_chem_real_time_toggled(self, enabled: bool) -> None:
+        """化学时间口径：自动（=真实墙钟）或手动固定步长。"""
+        self._chem_real_time = bool(enabled)
+        self.chem_dt_spinbox.setEnabled(not self._chem_real_time)
+        if self._chem_real_time:
+            self.chem_dt_auto_label.setText("自动值: 等待仿真运行")
+        else:
+            self.chem_dt_auto_label.setText(
+                f"手动值: {self._chem_dt:g} s/步（化学快慢会随机器负载变化）")
+        self.worker_chem_real_time_requested.emit(self._chem_real_time)
+
+    @classmethod
+    def _conc_slider_to_molarity(cls, step: int, lower: float, upper: float) -> float:
+        """滑块格数 → 摩尔浓度（对数插值）。"""
+        if upper <= 0.0 or lower <= 0.0 or upper <= lower:
+            return max(0.0, float(upper))
+        ratio = min(max(int(step), 0), cls.CONC_SLIDER_STEPS) / float(cls.CONC_SLIDER_STEPS)
+        return float(lower) * (float(upper) / float(lower)) ** ratio
+
+    @classmethod
+    def _molarity_to_conc_slider(cls, molarity: float, lower: float, upper: float) -> int:
+        """摩尔浓度 → 滑块格数（对数刻度的反函数，越界夹到端点）。"""
+        value = float(molarity)
+        if upper <= 0.0 or lower <= 0.0 or upper <= lower or value <= 0.0:
+            return 0
+        if value >= upper:
+            return cls.CONC_SLIDER_STEPS
+        span = math.log(float(upper) / float(lower))
+        return int(round(cls.CONC_SLIDER_STEPS * math.log(value / lower) / span))
+
+    def on_liquid_molarity_changed(self, value: float) -> None:
+        """浓度数字框改动：记住这个液体的浓度，并让滑块跟上。"""
+        fluid_type = self._conc_fluid
+        if fluid_type is None:
+            return
+        _default, upper, lower = self._conc_bounds
+        molarity = min(max(float(value), 0.0), upper)
+        self._liquid_molarity[fluid_type] = molarity
+        with QSignalBlocker(self.liquid_conc_slider):
+            self.liquid_conc_slider.setValue(
+                self._molarity_to_conc_slider(molarity, lower, upper))
+        self.worker_liquid_concentration_requested.emit(fluid_type, molarity)
+
+    def on_liquid_conc_slider_moved(self, step: int) -> None:
+        """滑块改动：算出浓度、写进数字框显示，再走同一条上报路径。"""
+        fluid_type = self._conc_fluid
+        _default, upper, lower = self._conc_bounds
+        if fluid_type is None or upper <= 0.0:
+            return
+        molarity = self._conc_slider_to_molarity(step, lower, upper)
+        with QSignalBlocker(self.liquid_conc_spin):
+            self.liquid_conc_spin.setValue(molarity)
+        self.on_liquid_molarity_changed(molarity)
+
+    def _sync_conc_controls(self, fluid_type: int) -> None:
+        """把浓度滑块/输入框换到当前液体的量程（Ctrl+滚轮换液体时调用）。
+
+        只改控件、不发信号：没被用户调过的液体在浓度表里保持缺席，播种时
+        沿用 phreeqc_config 那张实测过的默认成分表，不因切一次液体就固化一个值。
+        """
+        spin, slider = self.liquid_conc_spin, self.liquid_conc_slider
+        name = FLUID_TYPE_NAMES.get(int(fluid_type), f"液体 {fluid_type}")
+        self._conc_fluid = None
+        if liquid_molarity_bounds is None:
+            spin.setEnabled(False)
+            slider.setEnabled(False)
+            self.liquid_conc_hint.setText("PHREEQC 不可用（纯物理模式），没有浓度可调。")
+            return
+        try:
+            default_m, upper, stoich = liquid_molarity_bounds(fluid_type)
+        except KeyError as exc:
+            spin.setEnabled(False)
+            slider.setEnabled(False)
+            self.liquid_conc_hint.setText(f"{name} 浓度不可调：{exc}")
+            return
+        if not stoich:
+            spin.setEnabled(False)
+            slider.setEnabled(False)
+            self.liquid_conc_hint.setText(f"{name} 里没有溶质，浓度只对溶液可调。")
+            return
+        lower = max(upper / (10.0 ** self.CONC_SLIDER_DECADES), 1e-8)
+        self._conc_fluid = int(fluid_type)
+        self._conc_bounds = (default_m, upper, lower)
+        # 记下当前浓度，再把量程换掉（换量程会把越界的旧值夹掉）
+        molarity = min(max(self._liquid_molarity.get(int(fluid_type), default_m), 0.0), upper)
+        with QSignalBlocker(spin), QSignalBlocker(slider):
+            spin.setRange(0.0, upper)
+            spin.setSingleStep(max(1e-8, upper / 100.0))
+            spin.setValue(molarity)
+            slider.setValue(self._molarity_to_conc_slider(molarity, lower, upper))
+            spin.setEnabled(True)
+            slider.setEnabled(True)
+        self.liquid_conc_hint.setText(
+            f"默认 {default_m:g} mol/L，可调 0 ~ {upper:g} mol/L。"
+            f"滑块是对数刻度（{lower:g} ~ {upper:g}），更稀的值直接在框里输入。"
+            "只对之后新放入的液体粒子生效。")
+
+    def create_concentration_group(self) -> QGroupBox:
+        """液体浓度控件组（对数滑条 + 数字框 + 提示），挂在右侧物质库栏。"""
+        group = QGroupBox("当前液体浓度")
+        grid = QGridLayout(group)
+
+        self.liquid_conc_slider = QSlider(Qt.Horizontal)
+        self.liquid_conc_slider.setRange(0, self.CONC_SLIDER_STEPS)
+        self.liquid_conc_slider.setToolTip(
+            "对数刻度：每格乘同一个倍率，从最稀到最浓跨 6 个数量级。\n"
+            "滑块够不到的更稀区间可以直接在右边的框里输入。")
+        self.liquid_conc_slider.valueChanged.connect(self.on_liquid_conc_slider_moved)
+        grid.addWidget(self.liquid_conc_slider, 0, 0, 1, 2)
+
+        grid.addWidget(QLabel("浓度 (mol/L):"), 1, 0)
+        self.liquid_conc_spin = MolaritySpinBox()
+        self.liquid_conc_spin.setDecimals(self.CONC_DECIMALS)
+        self.liquid_conc_spin.setSuffix(" mol/L")
+        self.liquid_conc_spin.setToolTip(
+            "当前液体的溶质摩尔浓度，可直接输入数值。\n"
+            "只对该液体之后新生成的粒子生效，已经存在的水滴不会被抹掉重算。\n"
+            "上限取实测 RunCells 仍收敛的范围；再高 PHREEQC 的 state-0\n"
+            "模型失真（pH 会掉到 -0.85 以下），会被拒绝。")
+        self.liquid_conc_spin.valueChanged.connect(self.on_liquid_molarity_changed)
+        grid.addWidget(self.liquid_conc_spin, 1, 1)
+
+        self.liquid_conc_hint = QLabel("")
+        self.liquid_conc_hint.setWordWrap(True)
+        self.liquid_conc_hint.setStyleSheet("color: #9e9e9e; font-size: 9px;")
+        grid.addWidget(self.liquid_conc_hint, 2, 0, 1, 2)
+        return group
+
+    def on_grain_radius_changed(self, value: float) -> None:
+        """投放固体的等效晶粒半径（毫米，0=自动）；只影响之后投放的固体。"""
+        self._grain_radius_mm = max(0.0, float(value))
+        self.worker_grain_radius_requested.emit(self._grain_radius_mm)
+
     def create_monitoring_tab(self) -> QWidget:
         """创建实时监控标签页"""
         widget = QWidget()
         layout = QVBoxLayout(widget)
         layout.setSpacing(15)
-        
-        # 化学浓度可视化
-        viz_group = QGroupBox("化学浓度分布")
+
+        inventory_group = QGroupBox("整杯物质总量")
+        inventory_layout = QVBoxLayout()
+        self.inventory_summary = QLabel("等待仿真数据...")
+        self.inventory_summary.setWordWrap(True)
+        inventory_layout.addWidget(self.inventory_summary)
+        self.inventory_table = QTableWidget(0, 4)
+        self.inventory_table.setHorizontalHeaderLabels(["相态", "物质 / 基团", "总量", "单位"])
+        self.inventory_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.inventory_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.inventory_table.verticalHeader().setVisible(False)
+        self.inventory_table.horizontalHeader().setSectionResizeMode(
+            1, QHeaderView.Stretch)
+        self.inventory_table.setMaximumHeight(190)
+        self.inventory_table.setStyleSheet(
+            "QTableWidget { background-color: #353535; color: white; gridline-color: #555; }"
+            "QHeaderView::section { background-color: #444; color: white; }")
+        inventory_layout.addWidget(self.inventory_table)
+        inventory_note = QLabel(
+            "水相按 mol/kgw × 化学单元水质量计算，仅统计有粒子的单元；"
+            "固相与气相按当前 PHREEQC 库存。元素总量与物种总量分开列示，不能相加为化合物摩尔数。")
+        inventory_note.setWordWrap(True)
+        inventory_note.setStyleSheet("color: #aaaaaa; font-size: 9px;")
+        inventory_layout.addWidget(inventory_note)
+        inventory_group.setLayout(inventory_layout)
+        layout.addWidget(inventory_group)
+
+        viz_group = QGroupBox("化学空间分布")
         viz_layout = QVBoxLayout()
-        
+        field_controls = QHBoxLayout()
+        field_controls.addWidget(QLabel("分布指标:"))
+        self.field_combo = QComboBox()
+        self.field_combo.addItem("自动溶质", "solute")
+        self.field_combo.addItem("pH", "ph")
+        self.field_combo.currentIndexChanged.connect(
+            self._on_distribution_field_changed)
+        field_controls.addWidget(self.field_combo, 1)
+        field_controls.addWidget(QLabel("显示:"))
+        self.field_mode_combo = QComboBox()
+        self.field_mode_combo.addItem("浓度", False)
+        self.field_mode_combo.addItem("物质量", True)
+        self.field_mode_combo.currentIndexChanged.connect(
+            self._on_distribution_mode_changed)
+        field_controls.addWidget(self.field_mode_combo)
+        viz_layout.addLayout(field_controls)
         self.concentration_viz = ChemistryVisualizationWidget()
         viz_layout.addWidget(self.concentration_viz)
-        
         viz_group.setLayout(viz_layout)
         layout.addWidget(viz_group)
+
+        color_group = QGroupBox("粒子浓度着色")
+        color_layout = QVBoxLayout()
+        color_controls = QHBoxLayout()
+        color_controls.addWidget(QLabel("着色指标:"))
+        self.particle_field_combo = QComboBox()
+        self.particle_field_combo.addItem("pH", "ph")
+        self.particle_field_combo.currentIndexChanged.connect(
+            self._on_particle_field_changed)
+        color_controls.addWidget(self.particle_field_combo, 1)
+        color_controls.addWidget(QLabel("色阶:"))
+        self.particle_scale_combo = QComboBox()
+        self.particle_scale_combo.addItem("对数", True)
+        self.particle_scale_combo.addItem("线性", False)
+        self.particle_scale_combo.currentIndexChanged.connect(
+            self._on_particle_scale_changed)
+        color_controls.addWidget(self.particle_scale_combo)
+        color_layout.addLayout(color_controls)
+        self.particle_color_legend = QLabel(
+            "当前：pH；蓝 → 绿 → 红；灰色表示该粒子无数据")
+        self.particle_color_legend.setWordWrap(True)
+        self.particle_color_legend.setStyleSheet("color: #aaaaaa; font-size: 9px;")
+        color_layout.addWidget(self.particle_color_legend)
+        color_group.setLayout(color_layout)
+        layout.addWidget(color_group)
         
         # 性能监控
         perf_group = QGroupBox("性能监控")
@@ -1601,9 +3061,12 @@ class CoupledSimulationMainWindow(QMainWindow):
         self.fluid_desc_layout.setSpacing(2)
         particle_layout.addWidget(fluid_desc_host, 2, 0, 1, 2)
         self.fluid_desc_labels = []
-        
+
+        # 液体浓度控件已挪到右侧 3D 视口下方（见 create_concentration_group），
+        # 左栏这里只留粒子数量等生成参数。
+
         # 每次点击放入的粒子数量（间距 2r 的近立方点阵）
-        particle_layout.addWidget(QLabel("每次生成粒子数:"), 6, 0)
+        particle_layout.addWidget(QLabel("每次生成粒子数:"), 3, 0)
         self.particle_count_spin = QSpinBox()
         self.particle_count_spin.setRange(1, 20000)
         self.particle_count_spin.setValue(8)      # 默认与旧的 2x2x2 一致
@@ -1614,18 +3077,194 @@ class CoupledSimulationMainWindow(QMainWindow):
             "超过约 2000 个会分块逐层灌注（每块间自动跑几帧物理），\n"
             "这样大批量不会像瞬移一块水那样炸开。\n"
             "单次上限 20000：再大的量实测会把水打飞，请分多次点击。")
-        particle_layout.addWidget(self.particle_count_spin, 6, 1)
+        particle_layout.addWidget(self.particle_count_spin, 3, 1)
 
         particle_layout.addWidget(
             QLabel("按住左键会每 50ms 追加一批；大批量自动分块灌注，单次上限 20000。"),
-            7, 0, 1, 2)
+            4, 0, 1, 2)
         
         particle_group.setLayout(particle_layout)
         layout.addWidget(particle_group)
         
         layout.addStretch()
-        return widget
-    
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(widget)
+        return scroll
+
+    _FIELD_LABELS = {
+        "solute": "自动溶质",
+        "ph": "pH",
+        "H+": "H⁺",
+        "OH-": "OH⁻",
+        "Na+": "Na⁺",
+        "Cl-": "Cl⁻",
+        "Ca+2": "Ca²⁺",
+        "SO4-2": "SO₄²⁻",
+        "NH4+": "NH₄⁺",
+        "NO3-": "NO₃⁻",
+        "CO2": "CO₂(aq)",
+        "HCO3-": "HCO₃⁻",
+        "CO3-2": "CO₃²⁻",
+        "Fe+2": "Fe²⁺",
+        "Fe+3": "Fe³⁺",
+        "O2": "O₂(aq)",
+        "Fe": "溶解态铁（Fe 总量）",
+        "C": "溶解态碳（C 总量）",
+    }
+
+    def _field_display_name(self, kind: str) -> str:
+        return self._FIELD_LABELS.get(kind, kind)
+
+    def _populate_visualization_choices(self) -> None:
+        if self.rm is None:
+            return
+        components = [str(name) for name in self.rm.GetComponents()
+                      if str(name) not in {"H", "O", "Charge"}]
+        species = selected_output_species(self.rm.GetSelectedOutputHeadings())
+        field_items = ([("自动溶质", "solute"), ("pH", "ph")]
+                       + [(self._field_display_name(name), name)
+                          for name in components]
+                       + [(self._field_display_name(name), name)
+                          for name in species])
+        particle_items = ([("pH", "ph")]
+                          + [(self._field_display_name(name), name)
+                             for name in components]
+                          + [(self._field_display_name(name), name)
+                             for name in species])
+        field_current = (self.current_scenario.field_kind
+                         if self.current_scenario is not None else "solute")
+        particle_current = self.particle_field
+        for combo, items, current in (
+                (self.field_combo, field_items, field_current),
+                (self.particle_field_combo, particle_items, particle_current)):
+            blocker = QSignalBlocker(combo)
+            combo.clear()
+            for label, value in items:
+                combo.addItem(label, value)
+            index = combo.findData(current)
+            combo.setCurrentIndex(index if index >= 0 else 0)
+            del blocker
+        self._update_field_label(field_current, self.field_amount)
+        self._update_particle_color_legend()
+
+    def _on_distribution_field_changed(self):
+        kind = self.field_combo.currentData()
+        if not kind:
+            return
+        if kind == "ph" and self.field_mode_combo.currentData():
+            blocker = QSignalBlocker(self.field_mode_combo)
+            self.field_mode_combo.setCurrentIndex(0)
+            del blocker
+            self.field_amount = False
+            self.worker_field_amount_requested.emit(False)
+        self._update_field_label(kind, self.field_amount)
+        self.worker_field_kind_requested.emit(kind)
+
+    def _on_distribution_mode_changed(self):
+        amount = bool(self.field_mode_combo.currentData())
+        if self.field_combo.currentData() == "ph":
+            amount = False
+        self.field_amount = amount
+        self._update_field_label(self.field_combo.currentData(), amount)
+        self.worker_field_amount_requested.emit(amount)
+
+    def _on_particle_field_changed(self):
+        kind = self.particle_field_combo.currentData()
+        if not kind:
+            return
+        self.particle_field = kind
+        self.worker_particle_field_requested.emit(kind)
+        self._update_particle_color_legend()
+
+    def _on_particle_scale_changed(self):
+        self.particle_log_scale = bool(self.particle_scale_combo.currentData())
+        self.worker_particle_scale_requested.emit(self.particle_log_scale)
+        self._update_particle_color_legend()
+
+    def _update_particle_color_legend(self):
+        values = self.last_particle_field
+        name = self._field_display_name(self.particle_field)
+        if self.particle_field == "ph":
+            scale = "pH"
+        else:
+            scale = "对数" if self.particle_log_scale else "线性"
+        if values is None or values.size == 0:
+            detail = "等待粒子数据"
+        else:
+            arr = np.asarray(values, dtype=np.float64)
+            valid = np.isfinite(arr)
+            if self.particle_field != "ph":
+                valid &= arr >= 0.0
+            if np.any(valid):
+                detail = f"{float(np.min(arr[valid])):.3g} – {float(np.max(arr[valid])):.3g}"
+                if self.particle_field != "ph":
+                    detail += " mol/kgw"
+            else:
+                detail = "当前无有效数据"
+        self.particle_color_legend.setText(
+            f"当前：{name}（{scale}）；{detail}；蓝 → 绿 → 红；灰色表示无数据")
+
+    @Slot(str, bool)
+    def on_field_metadata_updated(self, kind: str, amount: bool):
+        self._update_field_label(kind, amount)
+
+    @Slot(dict)
+    def on_inventory_updated(self, inventory: Dict):
+        rows = [("液相", "H₂O", float(inventory.get("water_mass_kg", 0.0)), "kg")]
+        rows.extend(("液相", f"{name}（元素总量）", value, "mol")
+                    for name, value in sorted(
+                        inventory.get("aqueous_components", {}).items()))
+        rows.extend(("液相", f"{self._field_display_name(name)}（物种）", value, "mol")
+                    for name, value in sorted(
+                        inventory.get("aqueous_species", {}).items()))
+        rows.extend(("固相", name, value, "mol")
+                    for name, value in sorted(inventory.get("solid", {}).items()))
+        rows.extend(("气相", name, value, "mol")
+                    for name, value in sorted(inventory.get("gas", {}).items()))
+        self.inventory_table.setRowCount(len(rows))
+        for row, (phase, name, value, unit) in enumerate(rows):
+            for col, text in enumerate((phase, name, f"{value:.6g}", unit)):
+                item = QTableWidgetItem(text)
+                if col == 2:
+                    item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                self.inventory_table.setItem(row, col, item)
+        self.inventory_summary.setText(
+            f"{inventory.get('particle_count', 0)} 个粒子 · "
+            f"{inventory.get('occupied_cells', 0)} 个含水化学单元 · "
+            f"水 {inventory.get('water_mass_kg', 0.0):.6g} kg · "
+            f"固相 {inventory.get('solid_total_mol', 0.0):.6g} mol · "
+            f"气相 {inventory.get('gas_total_mol', 0.0):.6g} mol")
+
+    @Slot(str, np.ndarray)
+    def on_particle_field_updated(self, kind: str, values: np.ndarray):
+        if kind != self.particle_field:
+            return
+        self.last_particle_field = (np.asarray(values, dtype=np.float64).copy()
+                                    if values is not None else None)
+        self._update_particle_color_legend()
+        if not hasattr(self, "opengl_renderer") or self.opengl_renderer is None:
+            return
+        if not hasattr(self, "opengl_widget") or not self.opengl_widget.isValid():
+            return
+        count = self.opengl_renderer.particle_count
+        if count <= 0 or self.last_particle_field is None:
+            return
+        if self.last_particle_field.size < count:
+            return
+        subset = self.last_particle_field[:count]
+        try:
+            if self.particle_field == "ph":
+                colors = self.opengl_renderer.convert_ph_to_color(subset)
+            else:
+                colors = self.opengl_renderer.convert_concentration_to_color(
+                    subset, log_scale=self.particle_log_scale)
+            self.safe_update_particle_colors(colors)
+            self.opengl_widget.update()
+        except Exception as e:
+            logger.error("粒子浓度着色失败: %s", e)
+            logger.error(traceback.format_exc())
+
     def create_placeholder_panel(self) -> QWidget:
         """创建占位面板（当3D渲染不可用时）"""
         panel = QFrame()
@@ -1683,6 +3322,8 @@ class CoupledSimulationMainWindow(QMainWindow):
                 # 鼠标线程只负责把"在世界坐标哪里、生成哪种流体、多少个"
                 # 投递给 worker 线程。
                 particles_requested = Signal(object, int, int)
+                substance_requested = Signal(object, str, float)
+                substance_key_changed = Signal(str)
 
                 def __init__(self, renderer, mesh_system):
                     super().__init__()
@@ -1699,6 +3340,8 @@ class CoupledSimulationMainWindow(QMainWindow):
                     self.current_fluid_type = 1  # 当前液体类型 (1..7)
                     self.allowed_fluid_types = [1, 2, 3]  # 当前场景允许的液体
                     self.particles_per_click = 8  # 每次生成的粒子数（左侧面板可调）
+                    self.selected_substance_key = ""
+                    self.selected_substance_moles = 0.0
                     self.is_generating_particles = False
                     self.particle_generation_timer = QTimer()
                     self.particle_generation_timer.timeout.connect(self.continue_particle_generation)
@@ -1726,6 +3369,14 @@ class CoupledSimulationMainWindow(QMainWindow):
                         self.current_fluid_type = allowed[0]
                     self.update()
 
+                def set_substance_selection(self, key: str, moles: float):
+                    self.selected_substance_key = str(key)
+                    self.selected_substance_moles = float(moles)
+                    substance = substances.substance_by_key(str(key))
+                    if substance.phase == substances.PHASE_LIQUID:
+                        self.current_fluid_type = int(substance.fluid_type)
+                    self.update()
+
                 def initializeGL(self):
                     try:
                         import moderngl
@@ -1742,11 +3393,15 @@ class CoupledSimulationMainWindow(QMainWindow):
                 def mousePressEvent(self, event):
                     """鼠标按下事件 - 开始拖拽或粒子生成"""
                     if event.button() == Qt.LeftButton:
-                        # 左键：开始粒子生成
-                        self.is_generating_particles = True
-                        self.generate_particles_at_mouse(event.pos())
-                        self.particle_generation_timer.start()
-                        event.accept()
+                        if self.selected_substance_key:
+                            self.generate_particles_at_mouse(event.pos())
+                            event.accept()
+                        else:
+                            # 兼容未选择物质时的旧连续注水模式。
+                            self.is_generating_particles = True
+                            self.generate_particles_at_mouse(event.pos())
+                            self.particle_generation_timer.start()
+                            event.accept()
                     elif event.button() == Qt.RightButton:
                         # 右键：开始摄像机拖拽
                         self.is_dragging = True
@@ -1841,18 +3496,23 @@ class CoupledSimulationMainWindow(QMainWindow):
                     delta = event.angleDelta().y()
                     
                     if event.modifiers() & Qt.ControlModifier:
-                        # Ctrl+滚轮：在当前场景允许的液体类型里循环切换
-                        allowed = list(getattr(self, 'allowed_fluid_types', [1, 2, 3]))
-                        try:
-                            i = allowed.index(self.current_fluid_type)
-                        except ValueError:
-                            i = 0
-                        if delta > 0:
-                            i = (i + 1) % len(allowed)
-                        else:
-                            i = (i - 1) % len(allowed)
-                        self.current_fluid_type = allowed[i]
-                        print(f"切换到液体类型 {self.current_fluid_type}")
+                        candidates = [
+                            s.key for s in substances.LIQUID_SUBSTANCES
+                            if s.is_placeable
+                        ]
+                        if candidates:
+                            current = self.selected_substance_key
+                            try:
+                                i = candidates.index(current)
+                            except ValueError:
+                                i = 0
+                            i = (i + (1 if delta > 0 else -1)) % len(candidates)
+                            key = candidates[i]
+                            self.selected_substance_key = key
+                            substance = substances.substance_by_key(key)
+                            self.current_fluid_type = int(substance.fluid_type)
+                            self.substance_key_changed.emit(key)
+                            logger.info("切换液体：%s", substance.name)
                     else:
                         # 普通滚轮：缩放摄像机距离
                         zoom_sensitivity = 0.1
@@ -1876,40 +3536,39 @@ class CoupledSimulationMainWindow(QMainWindow):
                         self.ctx.viewport = (0, 0, width, height)
                 
                 def generate_particles_at_mouse(self, mouse_pos):
-                    """在鼠标位置生成粒子 - 修复版"""
+                    """把鼠标命中位置投递给 worker；化学与物理修改均在 worker 线程。"""
                     try:
-                        # 获取OpenGL坐标
-                        size = self.size()
-                        x = mouse_pos.x()
-                        y = mouse_pos.y()  # 不再需要Y轴翻转，screen_to_world中已经处理
-                        
-                        # 创建投影和视图矩阵
-                        projection = self.create_projection_matrix(size.width(), size.height())
-                        view = self.create_view_matrix()
-                        
-                        # 计算世界坐标
-                        world_pos = self.screen_to_world(x, y, size.width(), size.height(), 
-                                                        projection, view)
-                        
-                        # 限制生成位置在容器内部
-                        # 【修复】原来这里硬写 [-2,0.5,-2] ~ [2,3,2]，与 4x6x4 的
-                        # 大箱体配套；容器已改为 1.6x2.4x1.6，必须直接用
-                        # mesh_system 的边界，否则点击点会被推到容器外面。
-                        bounds_min = np.asarray(self.mesh_system.boundary_min)
-                        bounds_max = np.asarray(self.mesh_system.boundary_max)
-                        radius = float(CONFIG.PARTICLE_RADIUS)
-                        for axis in range(3):
-                            world_pos[axis] = np.clip(world_pos[axis],
-                                                      bounds_min[axis] + radius,
-                                                      bounds_max[axis] - radius)
-
-                        # 生成粒子
-                        self.add_fluid_particles(world_pos, self.current_fluid_type)
-                        
+                        world_pos = self.world_position_at_mouse(mouse_pos)
+                        if self.selected_substance_key:
+                            if self.selected_substance_moles <= 0.0:
+                                raise RuntimeError("请先在物质库中设置正数投放量")
+                            self.substance_requested.emit(
+                                world_pos, self.selected_substance_key,
+                                self.selected_substance_moles)
+                        else:
+                            self.add_fluid_particles(world_pos,
+                                                     self.current_fluid_type)
                     except Exception as e:
-                        print(f"粒子生成错误: {e}")
-                        import traceback
-                        traceback.print_exc()
+                        logger.exception("物质投放错误: %s", e)
+
+                def world_position_at_mouse(self, mouse_pos):
+                    size = self.size()
+                    x = mouse_pos.x()
+                    y = mouse_pos.y()
+                    projection = self.create_projection_matrix(
+                        size.width(), size.height())
+                    view = self.create_view_matrix()
+                    world_pos = self.screen_to_world(
+                        x, y, size.width(), size.height(), projection, view)
+                    bounds_min = np.asarray(self.mesh_system.boundary_min)
+                    bounds_max = np.asarray(self.mesh_system.boundary_max)
+                    radius = float(CONFIG.PARTICLE_RADIUS)
+                    for axis in range(3):
+                        world_pos[axis] = np.clip(
+                            world_pos[axis],
+                            bounds_min[axis] + radius,
+                            bounds_max[axis] - radius)
+                    return np.asarray(world_pos, dtype=np.float32)
                 
                 def continue_particle_generation(self):
                     """持续生成粒子（当鼠标按下时）"""
@@ -2135,7 +3794,7 @@ class CoupledSimulationMainWindow(QMainWindow):
             self.particle_count_spin.valueChanged.connect(
                 self.opengl_widget.set_particle_count)
             layout.addWidget(self.opengl_widget)
-            
+
             return panel
         except Exception as e:
             logger.error(f"创建3D渲染面板失败: {e}")
@@ -2174,6 +3833,7 @@ class CoupledSimulationMainWindow(QMainWindow):
                                'PHREEQC_AVAILABLE', None),))
 
             self.chem_initialized = True
+            self._populate_visualization_choices()
             self.status_bar.showMessage("化学系统初始化完成")
             logger.info("PHREEQCRM化学系统初始化成功")
         except Exception as e:
@@ -2197,10 +3857,16 @@ class CoupledSimulationMainWindow(QMainWindow):
         self.simulation_worker.moveToThread(self.simulation_thread)
         self.simulation_worker.simulation_updated.connect(self.on_simulation_update)
         self.simulation_worker.concentration_updated.connect(self.on_concentration_update)
-        self.simulation_worker.ph_data_updated.connect(self.on_ph_data_updated)  # 新增连接
+        self.simulation_worker.field_metadata_updated.connect(self.on_field_metadata_updated)
+        self.simulation_worker.particle_field_updated.connect(self.on_particle_field_updated)
+        self.simulation_worker.inventory_updated.connect(self.on_inventory_updated)
         self.simulation_worker.error_occurred.connect(self.on_simulation_error)
         self.simulation_worker.simulation_initialized.connect(self.on_simulation_initialized)
         self.simulation_worker.particles_updated.connect(self.on_particles_updated)
+        self.simulation_worker.static_solids_updated.connect(
+            self.on_static_solids_updated, Qt.QueuedConnection)
+        self.simulation_worker.gas_bubbles_updated.connect(
+            self.on_gas_bubbles_updated, Qt.QueuedConnection)
         self.simulation_worker.status_message.connect(self.on_worker_status)
 
         # 控制类调用全部排队到 worker 线程（显式 QueuedConnection，不依赖默认推断）。
@@ -2214,10 +3880,39 @@ class CoupledSimulationMainWindow(QMainWindow):
             self.simulation_worker.set_speed, Qt.QueuedConnection)
         self.worker_substeps_requested.connect(
             self.simulation_worker.set_physics_substeps, Qt.QueuedConnection)
+        self.worker_kinetics_scale_requested.connect(
+            self.simulation_worker.set_kinetics_time_scale,
+            Qt.QueuedConnection)
+        self.worker_chem_ratio_requested.connect(
+            self.simulation_worker.set_chem_step_ratio, Qt.QueuedConnection)
+        self.worker_chem_dt_requested.connect(
+            self.simulation_worker.set_chem_dt, Qt.QueuedConnection)
+        self.worker_chem_real_time_requested.connect(
+            self.simulation_worker.set_chem_real_time, Qt.QueuedConnection)
+        self.worker_liquid_concentration_requested.connect(
+            self.simulation_worker.set_liquid_molarity, Qt.QueuedConnection)
+        self.worker_grain_radius_requested.connect(
+            self.simulation_worker.set_solid_grain_radius, Qt.QueuedConnection)
         self.worker_field_kind_requested.connect(
             self.simulation_worker.set_field_kind, Qt.QueuedConnection)
-        # dock 在 worker 之前创建，把调试面板里的当前值补发一次
+        self.worker_field_amount_requested.connect(
+            self.simulation_worker.set_field_amount, Qt.QueuedConnection)
+        self.worker_particle_field_requested.connect(
+            self.simulation_worker.set_particle_field, Qt.QueuedConnection)
+        self.worker_particle_scale_requested.connect(
+            self.simulation_worker.set_particle_log_scale, Qt.QueuedConnection)
+        # 把主窗口当前物理子步数补发给 worker。
         self.worker_substeps_requested.emit(self._physics_substeps)
+        # 动力学倍率同样补发：化学标签页在 worker 存在之前就已构建。
+        self.worker_kinetics_scale_requested.emit(self._kinetics_time_scale)
+        self.worker_chem_ratio_requested.emit(self._chem_step_ratio)
+        self.worker_chem_dt_requested.emit(self._chem_dt)
+        self.worker_chem_real_time_requested.emit(self._chem_real_time)
+        # 浓度与晶粒半径同理：化学标签页/物质面板在 worker 存在之前就已构建，
+        # 用户可能在 start_simulation_thread 之前就来回调过滑块。
+        for fluid_type, molarity in sorted(self._liquid_molarity.items()):
+            self.worker_liquid_concentration_requested.emit(fluid_type, molarity)
+        self.worker_grain_radius_requested.emit(self._grain_radius_mm)
         # init_ui 阶段 worker 还不存在，场景里选的分布图指标没发出去；这里补发。
         if self.current_scenario is not None:
             self.worker_field_kind_requested.emit(self.current_scenario.field_kind)
@@ -2233,6 +3928,11 @@ class CoupledSimulationMainWindow(QMainWindow):
         if hasattr(self, 'opengl_widget'):
             self.opengl_widget.particles_requested.connect(
                 self.simulation_worker.add_particles_request, Qt.QueuedConnection)
+            self.opengl_widget.substance_requested.connect(
+                self.simulation_worker.place_substance_request,
+                Qt.QueuedConnection)
+            self.opengl_widget.substance_key_changed.connect(
+                self._select_substance_by_key)
         
         # 创建摄像机参数更新定时器
         self.camera_update_timer = QTimer()
@@ -2297,22 +3997,34 @@ class CoupledSimulationMainWindow(QMainWindow):
                 ft = selected_scenario.default_fluid_type
                 self.fluid_type_label.setText(
                     f"{ft} ({FLUID_TYPE_NAMES.get(ft, '?')})")
+            if hasattr(self, '_substance_lists'):
+                default_substance = next(
+                    (s for s in substances.LIQUID_SUBSTANCES
+                     if s.fluid_type == selected_scenario.default_fluid_type
+                     and s.is_placeable), None)
+                if default_substance is not None:
+                    self._select_substance_by_key(default_substance.key)
+            self.field_amount = False
+            if hasattr(self, "field_combo"):
+                for combo, value in ((self.field_combo, selected_scenario.field_kind),
+                                     (self.field_mode_combo, False)):
+                    blocker = QSignalBlocker(combo)
+                    index = combo.findData(value)
+                    combo.setCurrentIndex(index if index >= 0 else 0)
+                    del blocker
             self._update_field_label(selected_scenario.field_kind)
             if self.simulation_worker is not None:
+                self.worker_field_amount_requested.emit(False)
                 self.worker_field_kind_requested.emit(selected_scenario.field_kind)
 
-    def _update_field_label(self, kind: str):
-        """分布图标题：把 'Fe' / 'ph' / 'solute' 翻译成用户能读懂的指标名。"""
-        labels = {
-            "solute": "溶质浓度",
-            "ph": "pH",
-            "Fe": "溶解态铁（Fe 总量）",
-            "Fe+2": "溶解态 Fe²⁺（亚铁）",
-            "Fe+3": "溶解态 Fe³⁺（三价铁）",
-            "C": "溶解态碳（C 总量）",
-        }
+    def _update_field_label(self, kind: str, amount: bool = False):
+        name = self._field_display_name(kind)
+        if kind == "solute":
+            name = "自动溶质"
+        unit = ("（物质量 mol）" if amount else
+                "（pH）" if kind == "ph" else "（浓度 mol/kgw）")
         if hasattr(self, 'concentration_viz') and self.concentration_viz is not None:
-            self.concentration_viz.set_field_label(labels.get(kind, kind))
+            self.concentration_viz.set_field_label(name + unit)
 
     def _rebuild_fluid_desc_labels(self, allowed: List[int]):
         """按场景的液体白名单重建右侧"液体类型"说明行。"""
@@ -2422,6 +4134,10 @@ class CoupledSimulationMainWindow(QMainWindow):
         
         # 清除浓度可视化
         self.concentration_viz.clear()
+        self.last_particle_field = None
+        self.inventory_table.setRowCount(0)
+        self.inventory_summary.setText("等待仿真数据...")
+        self._update_particle_color_legend()
         
         self.status_bar.showMessage("仿真已重置")
 
@@ -2467,6 +4183,7 @@ class CoupledSimulationMainWindow(QMainWindow):
                 # setStyleSheet 每 100 ms 重解析一次 CSS 并触发 polish/重绘）
                 if fluid_type != getattr(self, '_last_fluid_type', None):
                     self._last_fluid_type = fluid_type
+                    self._sync_conc_controls(fluid_type)
                     allowed = getattr(self.opengl_widget, 'allowed_fluid_types',
                                       [1, 2, 3])
                     for i, label in enumerate(self.fluid_desc_labels):
@@ -2491,12 +4208,32 @@ class CoupledSimulationMainWindow(QMainWindow):
         self.particle_label.setText(str(stats.get("n_particles", 0)))
         self.chem_step_label.setText("是" if stats.get("chemical_step", False) else "否")
         self.chem_time_label.setText(f"{stats.get('chem_time', 0):.1f}s")
+        # 自动模式把本帧实际用的化学步长显示出来，用户能看到它确实在跟着墙钟变
+        dt_used = stats.get("chem_dt_used")
+        if self._chem_real_time and isinstance(dt_used, (int, float)) and dt_used > 0:
+            self.chem_dt_auto_label.setText(
+                f"自动值: {float(dt_used) * 1000:.0f} ms/化学步"
+                f"（≈{1.0 / float(dt_used):.1f} 步/s，化学时间＝墙钟时间）")
     
     @Slot(np.ndarray)
     def on_concentration_update(self, concentration_data: np.ndarray):
         """处理浓度数据更新"""
         self.concentration_viz.update_concentration_data(concentration_data)
     
+    @Slot(np.ndarray, np.ndarray)
+    def on_static_solids_updated(self, positions: np.ndarray, radii: np.ndarray):
+        if getattr(self, 'opengl_renderer', None) is not None:
+            self.opengl_renderer.update_static_solids(positions, radii)
+            if getattr(self, 'opengl_widget', None) is not None:
+                self.opengl_widget.update()
+
+    @Slot(np.ndarray, np.ndarray)
+    def on_gas_bubbles_updated(self, positions: np.ndarray, radii: np.ndarray):
+        if getattr(self, 'opengl_renderer', None) is not None:
+            self.opengl_renderer.update_gas_bubbles(positions, radii)
+            if getattr(self, 'opengl_widget', None) is not None:
+                self.opengl_widget.update()
+
     @Slot(np.ndarray)
     def on_particles_updated(self, particle_positions: np.ndarray):
         """处理粒子数据更新（位置；颜色由 on_ph_data_updated 单独刷新）"""

@@ -56,7 +56,7 @@ class MeshSystem:
         self.boundary_planes = []
 
         # 【清理 c2】删掉 self.pysplish_config 字典：全仓库仅此一处赋值、从未被读取，
-        # 而且里面的 gravity=[0.0,-9.8,0.0] 与真正下发给引擎的 -9.81 不一致，
+        # 而且里面的 gravity=[0.0,-9.8,0.0] 与真正下发给引擎的 CONFIG.GRAVITY 不一致，
         # 留着只会被当成"重力在这里配置"误导下一个人。
         # 真正生效的重力在 _initialize_pysplish_components() 里显式调用。
 
@@ -240,7 +240,7 @@ class MeshSystem:
         # 该参数在 C++ 侧直接绑定到 Simulation::m_gravitation.data()
         # （SPlisHSPlasH/Simulation.cpp:188），因此写入即时生效；
         # 必须在 initSimulation() 之后调用，之前所有大写常量都是 -1。
-        gravity = [0.0, -9.81, 0.0]
+        gravity = [0.0, -float(CONFIG.GRAVITY), 0.0]
         self.pysplish_simulation.setVec3ValueReal(
             self.pysplish_simulation.GRAVITATION, gravity)
         _g_now = self.pysplish_simulation.getVec3ValueReal(
@@ -882,6 +882,19 @@ class MeshSystem:
         raise RuntimeError(
             f"MeshSystem 没有可用的 FluidModel，无法添加 {n_new} 个粒子"
             "（禁止回退到无物理的本地假粒子数组）")
+
+    def add_static_particles(self, positions: np.ndarray,
+                             color=(150, 150, 150)):
+        """CPU 后端不支持运行时添加刚体边界粒子。
+
+        PySPlisHSPlasH 的 Python 绑定只暴露 FluidModel；没有把新增粒子标成
+        material=rigid body 的接口。静默退回成流体会得到"固体会漂走"的假结果，
+        所以这里硬失败，调用方应明确提示改用 Taichi 后端。
+        """
+        raise RuntimeError(
+            "当前物理后端为 CPU(PySPlisHSPlasH)，不支持运行时投放静止固体粒子。"
+            "请设置 PHREEGUI_PHYSICS_BACKEND=taichi 后重启程序。"
+            "（禁止把固体伪装成流体粒子。）")
 
     def get_particle_colors_by_type(self) -> np.ndarray:
         """根据粒子类型获取颜色

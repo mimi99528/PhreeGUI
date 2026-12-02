@@ -9,6 +9,12 @@ import numpy as np
 class Config:
     """系统配置类"""
 
+    # 几何坐标使用仿真单位；物理量按该标度换算为 SI。
+    METERS_PER_UNIT = 0.1
+    GRAVITY_M_S2 = 9.81
+    GRAVITY = GRAVITY_M_S2 / METERS_PER_UNIT
+    TIME_SCALE = float(np.sqrt(METERS_PER_UNIT))
+
     # ── 物理后端选择 ────────────────────────────────────────────────
     # "cpu"    = SPlisHSPlasH DFSPH（Bender2019 体积图边界，原实现，默认）
     # "taichi" = erizmr/SPH_Taichi DFSPH（Akinci2012 边界粒子，GPU 并行）
@@ -31,7 +37,11 @@ class Config:
     # 粒子间距就是 PARTICLE_SPACING。新增粒子必须按这个间距落格，
     # 否则初帧密度远超 density0，DFSPH 会把粒子炸开/压成一层。
     PARTICLE_RADIUS = 0.01
+    PARTICLE_RADIUS_METERS = PARTICLE_RADIUS * METERS_PER_UNIT
     PARTICLE_SPACING = PARTICLE_RADIUS * 2.0
+    PARTICLE_SPACING_METERS = PARTICLE_SPACING * METERS_PER_UNIT
+    # 两条 SPH 后端均以 0.8×直径³ 作为单粒等效体积，质量与化学体积记账共用此值。
+    PARTICLE_VOLUME_METERS = 0.8 * PARTICLE_SPACING_METERS ** 3
     # 容量上限。原来 MAX_EMITTER_PARTICLES=5000，点满 5000 个就再也加不进去
     # （状态栏报"求解器数组空间不足：要加 8 个，只剩 0"）。
     #
@@ -40,11 +50,10 @@ class Config:
     #   1M 容量 = 108 MB RSS，initSimulation 耗时与容量无关（恒 ~5 s）。
     #   numpy 侧 MAX_PARTICLES × 32 B = 32 MB，渲染 VBO 2 × 12 MB。
     #
-    # 为什么是 1M 而不是 10M：容器 1.6×2.4×1.6 m、间距 0.02 m 只有
-    #   80×120×80 = 768,000 个晶格位（点满整杯就这么多，超出容器的
+    # 为什么是 1M 而不是 10M：容器 0.08×0.12×0.08 m、间距 0.002 m 只有
+    #   40×60×40 = 96,000 个晶格位（点满整杯就这么多，超出容器的
     #   落点会被生成校验拒绝）。10M 个 r=0.01 的粒子根本放不进这个杯子；
-    #   而且 DFSPH 实测 200K 活跃时已 984 ms/步，1M 以上是十秒级，不可交互。
-    #   要真的跑数 M，必须先缩小 PARTICLE_RADIUS 并换更大的容器。
+    #   而且 DFSPH 的邻域与求解耗时随活跃粒子数快速增长，1M 级不可交互。
     MAX_PARTICLES = 1000000
     MAX_EMITTER_PARTICLES = 1000000  # 引擎预留容量，必须 <= MAX_PARTICLES
     H = PARTICLE_RADIUS * 2.0
@@ -76,12 +85,10 @@ class Config:
     DEPTH_NORMALIZE_RANGE = True  # 是否将深度值归一化到[0,1]范围
     
     # 容器参数
-    # 原来的容器是 4 x 6 x 4 的大箱体（地板 16 m²），同样多的水只会铺成
-    # 薄薄一层，看起来"永远是一个平面"。改成杯状容器（1.6 x 2.4 x 1.6，
-    # 地板 2.56 m²）后，同样的粒子数就能堆出可见的水深。
+    # 数值尺寸对应 8 × 12 × 8 cm 的烧杯，是原 16 × 24 × 16 cm 的一半。
     # CONTAINER_SIZE 是内部净尺寸，也是 mesh_system 边界体与点击生成范围
     # 的唯一真源；BOUNDARY_MIN/MAX 由它推导，不要各写一份。
-    CONTAINER_SIZE = np.array([1.6, 2.4, 1.6], dtype=np.float64)
+    CONTAINER_SIZE = np.array([0.8, 1.2, 0.8], dtype=np.float64)
     CONTAINER_BASE_Y = 0.0
     BOUNDARY_MIN = np.array([-CONTAINER_SIZE[0] * 0.5,
                              CONTAINER_BASE_Y,
@@ -89,17 +96,18 @@ class Config:
     BOUNDARY_MAX = np.array([CONTAINER_SIZE[0] * 0.5,
                              CONTAINER_BASE_Y + CONTAINER_SIZE[1],
                              CONTAINER_SIZE[2] * 0.5], dtype=np.float64)
+    CONTAINER_SIZE_METERS = CONTAINER_SIZE * METERS_PER_UNIT
     
     # PySPlisHSPlasH配置
     PYSPLISH_AVAILABLE = True
     SPLASHSURF_AVAILABLE = True
     USE_SSFR = True
     
-    # 时间步长配置 - 修复：SPH模拟需要更小的时间步长
-    # 典型值：0.001-0.005秒（基于CFL条件和粒子半径）
-    DEFAULT_TIME_STEP = 0.003  # 3ms，符合SPH稳定性要求
-    MIN_TIME_STEP = 0.001      # 1ms 最小步长
-    MAX_TIME_STEP = 0.01       # 10ms 最大步长（保守上限）
+    # 几何缩小到 0.1 m/unit 后，按 Froude 相似把时间步缩放 sqrt(0.1)。
+    BASE_TIME_STEP = 0.005
+    DEFAULT_TIME_STEP = BASE_TIME_STEP * TIME_SCALE
+    MIN_TIME_STEP = DEFAULT_TIME_STEP
+    MAX_TIME_STEP = 0.02 * TIME_SCALE
     CFL_FACTOR = 0.5           # CFL条件因子（稍微放宽以提高性能）
     # Taichi 后端没有引擎内的自适应 CFL（CPU 走 C++ TimeManager，会把
     # 传入的步长夹回稳定区间），所以必须自己按上游公式夹一次：
@@ -158,8 +166,7 @@ class Config:
     SURFACE_TENSION = 0.01
     
     # 渲染参数
-    # 容器改小之后相机要跟着靠近：原来 distance=10、target y=1.5 是为
-    # 4x6x4 大箱体配的，1.6 m 宽的杯子在 10 m 外只剩屏幕中间一小块。
+    # 相机距离使用仿真单位；0.1 m/unit 标度下约为 42 cm。
     CAMERA_DISTANCE = 4.2
     CAMERA_ANGLE_X = 0.5
     CAMERA_ANGLE_Y = 0.22
@@ -170,10 +177,7 @@ class Config:
     SSFR_FILTER_ITERATIONS = 6  # 增加迭代次数
     SSFR_FILTER_INTERVALS = [1, 1, 2, 2, 4, 4]  # 小步长优先，密集采样
     SSFR_BLUR_SIGMA = 3.0
-    # 深度 sigma 的单位是米（深度 pass 存的是视图空间线性深度）。
-    # 原来 0.015 m 远小于粒子半径 0.05 m，双边滤波把每个粒子的深度起伏
-    # 都当成"边缘"保留下来，于是水面呈一颗颗圆包。放宽到 ~0.04 m 后
-    # 相邻粒子被当成同一张表面平滑掉。
+    # 深度 sigma 使用仿真单位；当前物理值为 4 mm。
     SSFR_DEPTH_SIGMA = 0.04
     SSFR_BLUR_RADIUS = 4
     # 1.5× 会把粒子渲染成互相重叠的大圆包（看起来像糖浆）。
@@ -186,10 +190,10 @@ class Config:
     
     # 材质参数 (已根据SSFR渲染参数面板调整)
     alpha_liquid = 2
-    WATER_COLOR = (0.04 / alpha_liquid, 0.28 / alpha_liquid, 0.60 / alpha_liquid)
-    ALPHA_BASE = 0.05              # 基础透明度: 0.05 (原0.08)
-    FRESNEL_POWER = 8.0            # 菲涅尔幂次: 4.0 (不变)
-    SPEC_POWER = 70.0             # 镜面反射强度: 137 (原150)
+    WATER_COLOR = (0.02 / alpha_liquid, 0.14 / alpha_liquid, 0.60 / alpha_liquid)
+    ALPHA_BASE = 0.02              # 基础透明度: 0.05 (原0.08)
+    FRESNEL_POWER = 10.0            # 菲涅尔幂次: 4.0 (不变)
+    SPEC_POWER = 30.0             # 镜面反射强度: 137 (原150)
     SIGMA_A = 1.1                  # 吸收系数: 1.1 (原3.5)
     SIGMA_S = 0.20                 # 散射系数: 0.20 (原0.15)
     SHADOW_STRENGTH = 0.50         # 阴影强度: 0.50 (原0.55)

@@ -281,10 +281,9 @@ class TestTimeStepRestoration(unittest.TestCase):
 # ══════════════════════════════════════════════════════════════════════════
 
 def _phreeqc_database_available():
-    """检查 phreeqc.dat 数据库文件是否可用"""
-    return os.path.exists(
-        os.path.join(os.path.dirname(os.path.abspath(__file__)), 'phreeqc.dat')
-    )
+    """检查运行时真源数据库（合并库优先）是否可用"""
+    from phreeqc_config import find_phreeqc_database
+    return find_phreeqc_database() is not None
 
 
 @unittest.skipUnless(_phreeqc_database_available(), "phreeqc.dat not available")
@@ -311,9 +310,9 @@ class TestEndToEndSimulation(unittest.TestCase):
         self.rm.SetUnitsSolution(2)
         self.rm.SetPrintChemistryOn(False, False, False)
 
-        db_path = os.path.join(
-            os.path.dirname(os.path.abspath(__file__)), 'phreeqc.dat'
-        )
+        from phreeqc_config import find_phreeqc_database
+        db_path = find_phreeqc_database()
+        self.assertIsNotNone(db_path)
         self.rm.LoadDatabase(db_path)
 
         # 使用带 KNOBS 的溶液定义
@@ -526,6 +525,77 @@ class TestExtremeConcentrationExclusion(unittest.TestCase):
         self.assertFalse(np.any(problematic))
         mapping = build_consecutive_mapping(ncells, problematic)
         self.assertEqual(mapping, list(range(ncells)))
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# 测试套件 7：只求解实际投入的元素
+# ══════════════════════════════════════════════════════════════════════════
+
+@unittest.skipUnless(_phreeqc_database_available(), "phreeqc.dat not available")
+class TestOnDemandElements(unittest.TestCase):
+    def setUp(self):
+        import phreeqc_config
+        self.phreeqc_config = phreeqc_config
+        self.rm = phreeqc_config.create_fully_initialized_phreeqcrm(1, 1, 1)
+        self.sim = None
+
+    def tearDown(self):
+        if self.sim is not None:
+            self.sim.rm = None
+            self.sim = None
+        self.rm.CloseFiles()
+        self.rm = None
+
+    def test_neutral_water_has_no_carbon_component(self):
+        self.assertEqual(
+            list(self.rm.GetComponents()), ["H", "O", "Charge"])
+        conc = np.asarray(self.rm.GetConcentrations()).reshape(-1)
+        self.assertEqual(conc.size, 3)
+        self.assertTrue(np.isfinite(conc).all())
+
+    def test_registering_co2_adds_only_carbon(self):
+        import substances
+        added = self.phreeqc_config.register_substance_components(
+            self.rm, substances.substance_by_key("co2_liq"))
+        self.assertEqual(added, ["C"])
+        self.assertEqual(
+            list(self.rm.GetComponents()), ["H", "O", "Charge", "C"])
+        conc = np.asarray(self.rm.GetConcentrations()).reshape(-1)
+        self.assertEqual(conc.size, 4)
+        self.assertEqual(float(conc[-1]), 0.0)
+
+    def test_particle_columns_expand_without_losing_water_state(self):
+        import numpy as np
+        import substances
+        from coupled_simulation import CoupledSimulation
+
+        self.sim = CoupledSimulation(
+            phreeqc_rm=self.rm, chem_grid_dim=1,
+            domain_min=np.array([0.0, 0.0, 0.0]),
+            domain_max=np.array([1.0, 1.0, 1.0]))
+        self.sim.initialize()
+        self.assertTrue(self.sim.pure_water_cells.all())
+        self.sim.seed_particle_chemistry(np.array([0]), 1)
+        water_row = self.sim._particle_solutions[0].copy()
+
+        self.sim._ensure_substance_components(
+            substances.substance_by_key("co2_liq"))
+        self.assertTrue(self.sim.pure_water_cells.all())
+        self.sim.seed_particle_chemistry(np.array([0]), 4)
+
+        np.testing.assert_array_equal(
+            self.sim._particle_solutions[0, :3], water_row)
+        self.assertAlmostEqual(float(self.sim._particle_solutions[0, 3]), 1e-3)
+        self.assertEqual(self.sim._initial_equilibrium_conc.shape, (1, 4))
+        self.assertEqual(float(self.sim._initial_equilibrium_conc[0, 3]), 0.0)
+        self.assertEqual(self.sim.chem_field.phreeqc_conc.size, 4)
+
+    def test_salt_registration_does_not_add_carbon(self):
+        import substances
+        added = self.phreeqc_config.register_substance_components(
+            self.rm, substances.substance_by_key("nacl_s"))
+        self.assertEqual(set(added), {"Na", "Cl"})
+        self.assertNotIn("C", self.rm.GetComponents())
 
 
 # ══════════════════════════════════════════════════════════════════════════

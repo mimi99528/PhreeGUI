@@ -5,8 +5,9 @@ PHREEQCRM 配置和初始化模块
 
 import os
 import logging
+import math
 import weakref
-from typing import List, Dict, Optional
+from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 try:
@@ -15,6 +16,15 @@ try:
 except ImportError:
     PHREEQC_AVAILABLE = False
     print("警告: phreeqcrm 模块未安装")
+
+# 物质库（固/液/气三相 → PHREEQC 表示）。只做单向依赖：本模块 import
+# substances，substances 不反过来 import 本模块，避免循环。
+try:
+    import substances as _substances
+except ImportError:  # 直接以脚本方式运行、仓库根不在 sys.path 时的兜底
+    import sys as _sys
+    _sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import substances as _substances
 
 # 配置日志
 _chem_logger = logging.getLogger("phreeqc_config")
@@ -115,6 +125,24 @@ def require_rm_mapped(rm, where: str) -> None:
             % where)
 
 
+SELECTED_OUTPUT_SPECIES: Tuple[str, ...] = (
+    "H+", "OH-", "Na+", "Cl-", "Ca+2", "SO4-2", "NH4+", "NO3-",
+    "CO2", "HCO3-", "CO3-2", "Fe+2", "Fe+3", "O2",
+    # 合并库新增物种（碘/银/高锰酸根/有机拟元素）
+    "MnO4-", "I-", "I2", "Ag+", "Acetate-", "HAcetate", "Ethanol",
+)
+
+
+def selected_output_species(headings: Sequence[str]) -> List[str]:
+    """从 SelectedOutput 标题提取实际可用的 -molalities 物种。"""
+    species = []
+    for heading in headings:
+        heading = str(heading)
+        if heading.startswith("m_") and "(mol/kgw)" in heading:
+            species.append(heading[2:heading.index("(")])
+    return species
+
+
 # 默认配置参数
 # 【c1 注记】DEFAULT_NX/NY/NZ=6 只作为本文件内三个函数的形参默认值存在，
 # 生产链路并不使用它们：GUI 构造期 :584 -> initialize_chemistry_system() ->
@@ -143,16 +171,21 @@ DEFAULT_NXYZ = DEFAULT_NX * DEFAULT_NY * DEFAULT_NZ
 #   两条路径各 nt 化学末态与 nt=1 均逐位相同（ndiff=0）。
 DEFAULT_NTHREADS = 4
 
-# ==================== 数据库路径（决策 D2：唯一真源 = 仓库根 phreeqc.dat）====================
+# ==================== 数据库路径（决策 D2：唯一真源 = 仓库根数据库文件）====================
 # 原状态（已实测确证）：phreeqc_config.DATABASE_PATHS 与 utils.DATABASE_PATHS 是两份
 # 互不相同的候选列表，且都按 cwd 解析；运行时两边都命中
 # C:\phreeqc\database\phreeqc.dat，而 test_water_activity.py 用的是仓库根的 phreeqc.dat。
 # 两个文件差 132 行化学定义（NaF 差 2.14 个 log_k ≈138×、氟石 delta_h/analytic 不同、
 # 仓库版多 K+ + F- = KF、启用硝酸根→铵还原），于是"pytest 绿"根本不能代表"仿真用的库对"。
 #
-# 现在：解析一律 __file__ 基，仓库根优先；系统安装路径只是 fallback。
+# 2026-12-02 起：运行时唯一真源 = 仓库根 phreeqc_merged.dat（由
+# _scratch_db_merge.py 以仓库 phreeqc.dat 为骨架，把 LLNL/minteq 的碘、银、
+# Mn(+6/+7)、有机酸与项目自定义相合并进来，并已用真 PhreeqcRM 探针验证）。
+# 仓库根 phreeqc.dat 保留为骨架/回归基线；系统安装路径仍只是 fallback。
+# 测试端必须同样走 find_phreeqc_database()，避免再次出现"测试与运行不同源"。
 PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 REPO_DATABASE_PATH = os.path.join(PROJECT_ROOT, "phreeqc.dat")
+REPO_MERGED_DATABASE_PATH = os.path.join(PROJECT_ROOT, "phreeqc_merged.dat")
 
 # 系统安装位置（仅 fallback；不再包含 "../phreeqc.dat" —— 它会随 cwd 漂到上一级目录）
 # 注：PITZER.DAT 路线本轮不启用，保留注释以免丢失作者意图。
@@ -168,12 +201,24 @@ SYSTEM_DATABASE_PATHS = [
 def find_phreeqc_database() -> Optional[str]:
     """返回唯一真源数据库的绝对路径。
 
-    解析顺序（决策 D2）：仓库根 phreeqc.dat → 系统安装路径。
+    解析顺序（决策 D2）：仓库根 phreeqc_merged.dat → 仓库根 phreeqc.dat
+    → 系统安装路径。合并库缺失时退回骨架库并记 error；骨架库不含碘/银/
+    高锰酸根/乙酸根等 SELECTED_OUTPUT 物种，实测 RunString 返回 -7，
+    启动会硬失败（不是"少几种物质但仍能跑"）。
     找不到时返回 None 并记 error；调用方必须硬失败，不得静默换成别的库。
     """
+    if os.path.isfile(REPO_MERGED_DATABASE_PATH):
+        path = os.path.abspath(REPO_MERGED_DATABASE_PATH)
+        _chem_logger.info("使用仓库合并数据库: %s", path)
+        return path
+
     if os.path.isfile(REPO_DATABASE_PATH):
         path = os.path.abspath(REPO_DATABASE_PATH)
-        _chem_logger.info("使用仓库真源 PHREEQC 数据库: %s", path)
+        _chem_logger.error(
+            "仓库根 %s 缺失，退回骨架库 %s —— 骨架库缺碘/银/高锰酸根/"
+            "乙酸根等 SELECTED_OUTPUT 物种，RunString 会返回 -7，启动将硬失败；"
+            "请补回合并库",
+            REPO_MERGED_DATABASE_PATH, path)
         return path
 
     for db_path in SYSTEM_DATABASE_PATHS:
@@ -326,18 +371,126 @@ WATER_COMPOSITIONS = {
     6: FERROUS_WATER_COMPOSITION,
     7: AERATED_WATER_COMPOSITION,
 }
+# 【本轮新增】液体 8..12（食盐水 / 硫酸铜 / 稀硫酸 / 氯化铁 / 石灰水）。
+# 成分表由 substances.new_liquid_compositions() 提供，口径与上面 1..7 相同：
+# 元素总量 mol/L。加进来之后，粒子播种（seed_particle_chemistry）不需要任何
+# 改动就能支持这些液体 —— 它只认 WATER_COMPOSITIONS 的键。
+WATER_COMPOSITIONS.update(_substances.new_liquid_compositions())
+
+# ==================== 液体浓度（用户可调）====================
+# 上面那批表是"默认浓度下的元素总量"，数值都是实测核对过的，不动它们。
+# 浓度滑块改的是溶质的摩尔浓度：在默认表上按化学计量补差值，
+# 所以 molarity = 默认值时返回的表与原表逐位相同（回归可验）。
+#
+# 每 mol/L 溶质贡献多少 mol/L 元素，就是它的化学式系数（含结晶水/电离出的氢）：
+#   HCl → H 1、Cl 1；H2SO4 → H 2、S 1、O 4；HNO3 → H 1、N 1、O 3
+# 上限取"实测 RunCells 仍然收敛"的范围（探针 _scratch_acid_probe.py：
+# 三种强酸 1e-6 ~ 10 mol/L 全部 status=0，pH 3.01 / 0.15 / -0.85 逐级对应
+# 1e-3 / 1 / 10 mol/L），再往上贴实际试剂浓度。
+LIQUID_CONCENTRATIONS: Dict[int, Tuple[Dict[str, float], float, float]] = {
+    1: ({}, 0.0, 0.0),                                  # 纯水：没有溶质可调
+    2: ({'H': 1.0, 'Cl': 1.0}, 1.0e-3, 12.0),           # 盐酸，浓盐酸约 12 mol/L
+    3: ({'Na': 1.0, 'O': 1.0, 'H': 1.0}, 1.0e-3, 10.0),  # 氢氧化钠
+    4: ({'C': 1.0, 'O': 2.0}, 1.0e-3, 1.0),              # 碳酸水 CO2
+    5: ({'Na': 1.0, 'H': 1.0, 'C': 1.0, 'O': 3.0}, 1.0e-3, 1.2),   # NaHCO3
+    6: ({'Fe': 1.0, 'Cl': 2.0}, 1.0e-3, 1.0),            # 氯化亚铁（无氧基线）
+    7: ({'O': 2.0}, 5.0e-4, 1.0e-2),                     # 曝气水：按溶解 O2 计
+    8: ({'Na': 1.0, 'Cl': 1.0}, 0.1, 6.1),               # 食盐水，溶解度 6.1 mol/L
+    9: ({'Cu': 1.0, 'S': 1.0, 'O': 4.0}, 0.1, 1.3),      # 硫酸铜
+    10: ({'H': 2.0, 'S': 1.0, 'O': 4.0}, 0.1, 18.0),     # 硫酸，浓硫酸约 18 mol/L
+    11: ({'Fe': 1.0, 'Cl': 3.0}, 0.01, 2.0),             # 氯化铁
+    12: ({'Ca': 1.0, 'O': 2.0, 'H': 2.0}, 0.02, 0.05),   # 石灰水，常温饱和约 0.02
+    13: ({'H': 1.0, 'N': 1.0, 'O': 3.0}, 0.1, 15.0),     # 硝酸，浓硝酸约 15 mol/L
+    14: ({'Acetate': 1.0}, 0.1, 2.0),                     # 醋酸（拟元素整分子），浓醋酸约 17 M，取收敛上限
+    15: ({'Ethanol': 1.0}, 0.1, 10.0),                    # 乙醇（拟元素整分子）
+    16: ({'Peroxide': 1.0}, 0.1, 10.0),                   # 双氧水（拟元素整分子），30% 约 9.8 M
+}
+
+
+def liquid_molarity_bounds(fluid_type: int) -> Tuple[float, float, float]:
+    """该液体的 (默认摩尔浓度, 允许上限, 溶质元素计量表)。
+
+    上限为 0 表示这种液体没有溶质可调（只有纯水）。
+    """
+    try:
+        stoich, default_m, max_m = LIQUID_CONCENTRATIONS[int(fluid_type)]
+    except KeyError as exc:
+        raise KeyError(
+            f"流体类型 {fluid_type!r} 没有登记浓度模型；"
+            f"可选 {sorted(LIQUID_CONCENTRATIONS)}") from exc
+    return float(default_m), float(max_m), dict(stoich)
+
+
+def liquid_composition(fluid_type: int,
+                       molarity: Optional[float] = None) -> Dict[str, float]:
+    """按用户设定的摩尔浓度给出元素总量表（mol/L）。
+
+    口径与 WATER_COMPOSITIONS 完全一致（元素总量，不是物种名），只是溶质那一块
+    按 (molarity - 默认浓度) × 化学式系数补差值。molarity 缺省或等于默认值时
+    返回的表与原表逐位相同。
+    """
+    fluid_type = int(fluid_type)
+    base = WATER_COMPOSITIONS.get(fluid_type)
+    if base is None:
+        raise KeyError(
+            f"流体类型 {fluid_type!r} 没有成分表；"
+            f"可选 {sorted(WATER_COMPOSITIONS)}")
+    default_m, max_m, stoich = liquid_molarity_bounds(fluid_type)
+    table = dict(base)
+    if molarity is None:
+        return table
+    molarity = float(molarity)
+    if not math.isfinite(molarity) or molarity < 0.0:
+        raise ValueError(f"液体 {fluid_type} 的摩尔浓度非法: {molarity!r} mol/L")
+    if not stoich:
+        if molarity > 0.0:
+            raise ValueError(
+                f"流体类型 {fluid_type} 没有溶质，不能设浓度（收到 {molarity} mol/L）")
+        return table
+    if molarity > max_m:
+        raise ValueError(
+            f"流体类型 {fluid_type} 的摩尔浓度 {molarity} mol/L 超过上限 {max_m}："
+            "再高 PHREEQC 的 state-0 模型已经失真（实测 pH 低于 -0.85），拒绝硬算。")
+    delta = molarity - default_m
+    if delta == 0.0:
+        return table
+    for element, per_mol in stoich.items():
+        table[element] = float(table.get(element, 0.0)) + delta * float(per_mol)
+        if table[element] < 0.0:
+            raise ValueError(
+                f"流体类型 {fluid_type} 在 {molarity} mol/L 时元素 {element} "
+                f"总量会变成 {table[element]:.6g}（默认表里只有 "
+                f"{base.get(element, 0.0):.6g}）——该液体的默认浓度就是它的下限。")
+    return table
+
 
 # 液体类型 → 界面显示名。GUI 的 Ctrl+滚轮切换、液体标签都用这一张表，
 # 不再在三个地方各写一份 ["水", "酸性溶液", "碱性溶液"]。
 FLUID_TYPE_NAMES = {
     1: "水",
-    2: "酸性溶液 (HCl)",
-    3: "碱性溶液 (NaOH)",
+    2: "盐酸 (HCl)",
+    3: "氢氧化钠溶液 (NaOH)",
     4: "碳酸水 (CO₂)",
     5: "碳酸氢钠水 (NaHCO₃)",
     6: "亚铁水 (Fe²⁺)",
     7: "曝气水 (O₂)",
 }
+for _liq in _substances.LIQUID_SUBSTANCES:
+    if _liq.fluid_type > 7 and _liq.is_placeable:
+        FLUID_TYPE_NAMES[_liq.fluid_type] = _liq.name
+
+# 数据库里真实存在的元素/组分名集合。用于区分两类"查不到"：
+#   - 元素本来就是 0（例如中性水里没有 Cu）→ 静默按 0.0，这是设计内的；
+#   - 名字根本不是组分（例如旧代码写的 'H+'、'Cl-' 物种名）→ error。
+# 后者是上一轮 b1/b4 花很大力气才抓出来的错误，必须继续报错。
+DATABASE_COMPONENT_NAMES = frozenset({
+    'H', 'O', 'Charge', 'C', 'Ca', 'Mg', 'Na', 'K', 'Fe', 'Mn', 'Al',
+    'Ba', 'Sr', 'Si', 'Cl', 'S', 'N', 'B', 'P', 'F', 'Li', 'Br', 'Zn',
+    'Cd', 'Pb', 'Cu',
+    # 合并库新增（phreeqc_merged.dat）：碘、银、Mn(+6/+7) 之外的有机拟元素
+    'I', 'Ag', 'Acetate', 'Citrate', 'Formate', 'Tartarate',
+    'Ethanol', 'Peroxide',
+})
 
 
 def composition_values(comp_names: List[str],
@@ -345,7 +498,9 @@ def composition_values(comp_names: List[str],
                        logger=None) -> List[float]:
     """按 comp_names 顺序从任意组分表取值。
 
-    未命中：0.0 + error（不再静默用 1e-6 污染体系，也不静默跳过粒子）。
+    未命中分两种（本轮细化，避免加了固相后每个粒子刷一条 error）：
+      - 名字是数据库里真实存在的组分、只是这张成分表没列 → 0.0（静默）；
+      - 名字根本不是组分（物种名、拼写错误）→ 0.0 + error，绝不静默。
     """
     values = []
     unknown = []
@@ -354,10 +509,12 @@ def composition_values(comp_names: List[str],
             values.append(float(table[name]))
         else:
             values.append(0.0)
-            unknown.append(name)
+            if name not in DATABASE_COMPONENT_NAMES:
+                unknown.append(name)
     if unknown:
-        msg = ("组分 %s 不在给定的初始成分表中，已按 0.0 处理；"
-               "如果它应当有投入，请补全成分表。" % (sorted(set(unknown))))
+        msg = ("组分 %s 不是数据库组分名，已按 0.0 处理；"
+               "如果它应当有投入，请用 GetComponents() 给出的名字补全成分表。"
+               % (sorted(set(unknown))))
         (logger or _chem_logger).error(msg)
     return values
 
@@ -381,6 +538,131 @@ def build_component_major_concentrations(comp_names: List[str],
     """
     values = np.asarray(neutral_water_values(comp_names, logger), dtype=np.float64)
     return np.repeat(values, int(n_cells))
+
+
+# ==================== 固相 / 气相：现场投放的输入构造 ====================
+# 实测依据（D:\tmp_pg_verify\substance_probe3.log / probe4b_*.log）：
+#   - EQUILIBRIUM_PHASES 的列是 `相名 <目标SI> <摩尔数>`，第二列是目标饱和
+#     指数不是摩尔数；放置固体必须写 `相名 0 <moles>`。
+#   - 给单元换相组合要用 InitialEquilibriumPhases2Module 指向一个新块，
+#     -1 表示该单元不动（probe3：重传 cell2 后 cell0/1 的相量逐位不变）。
+#   - 每单元只能指向一个块，所以"同单元多种固体"必须合成一个块。
+def initial_equilibrium_block_count() -> int:
+    """按需注册固相时保留的 EQUILIBRIUM_PHASES 块号数量。"""
+    return len(_substances.all_solid_phase_names())
+
+
+def initial_gas_block_count() -> int:
+    """按需注册气体组分时保留的 GAS_PHASE 块号数量。"""
+    return len(_substances.all_gas_component_names())
+
+
+def build_equilibrium_phases_block_input(block_index: int,
+                                         phase_amounts: Sequence[Tuple[str, float]]
+                                         ) -> str:
+    """构造"一个单元当前固相组合"的输入串（新块）。
+
+    Args:
+        block_index: PHREEQC 输入里的块编号（> 注册块数，且会话内不复用）
+        phase_amounts: [(相名, 剩余摩尔数), ...]，摩尔数必须是**剩余量**，
+            因为块里的数字就是下一轮的初始量。
+    """
+    idx = int(block_index)
+    if idx <= initial_equilibrium_block_count():
+        raise ValueError(
+            "块号 %d 会覆盖启动注册块（前 %d 个）。"
+            % (idx, initial_equilibrium_block_count()))
+    lines = ["EQUILIBRIUM_PHASES %d" % idx]
+    for name, moles in phase_amounts:
+        m = float(moles)
+        if not np.isfinite(m) or m < 0.0:
+            raise ValueError("相 %r 的摩尔数非法: %r" % (name, moles))
+        if m > 0.0:
+            lines.append("    %s 0 %r" % (name, m))
+    if len(lines) == 1:
+        raise ValueError("块 %d 没有任何相（mol>0）" % idx)
+    lines.append("END")
+    return "\n".join(lines) + "\n"
+
+
+def build_gas_phase_input(block_index: int, volume_l: float,
+                          comp_moles: Sequence[Tuple[str, float]]) -> str:
+    """构造 GAS_PHASE 输入块（定体积），供 InitialGasPhases2Module 使用。"""
+    idx = int(block_index)
+    lines = ["GAS_PHASE %d" % idx, "    -fixed_volume",
+             "    -volume %r" % float(volume_l)]
+    for comp, moles in comp_moles:
+        m = float(moles)
+        if not np.isfinite(m) or m < 0.0:
+            raise ValueError("气体组分 %r 的摩尔数非法: %r" % (comp, moles))
+        lines.append("    %s %r" % (comp, m))
+    lines.append("END")
+    return "\n".join(lines) + "\n"
+
+
+def register_substance_components(rm: PhreeqcRM, substance) -> List[str]:
+    """只登记该物质实际含有的元素，并返回新追加的组分名。"""
+    current = set(require_components(rm))
+    blocks: List[str] = []
+
+    if substance.phase == _substances.PHASE_LIQUID:
+        composition = WATER_COMPOSITIONS.get(int(substance.fluid_type))
+        if composition is None:
+            raise ValueError(f"液体 {substance.key!r} 没有成分表")
+        elements = [
+            name for name, value in composition.items()
+            if name not in ("H", "O", "Charge") and float(value) != 0.0
+            and name not in current
+        ]
+        if elements:
+            lines = [
+                f"SOLUTION {int(substance.fluid_type)}",
+                "    units mol/L",
+                "    temp 25.0",
+                "    pH 7.0 charge",
+            ]
+            for name in elements:
+                input_name = {"S": "S(6)", "Fe": "Fe(2)"}.get(name, name)
+                lines.append(f"    {input_name} 1.0e-12")
+            lines.append("END")
+            blocks.append("\n".join(lines))
+    elif substance.phase == _substances.PHASE_SOLID:
+        phase_names = _substances.all_solid_phase_names()
+        block_index = phase_names.index(substance.phase_name) + 1
+        blocks.append(
+            f"EQUILIBRIUM_PHASES {block_index}\n"
+            f"    {substance.phase_name} 0 1.0e-12\nEND")
+    elif substance.phase == _substances.PHASE_GAS:
+        gas_names = _substances.all_gas_component_names()
+        for name, _ratio in substance.gas_components:
+            block_index = gas_names.index(name) + 1
+            blocks.append(
+                f"GAS_PHASE {block_index}\n"
+                "    -fixed_volume\n"
+                "    -volume 0.001\n"
+                f"    {name} 1.0e-12\nEND")
+    else:
+        raise ValueError(f"未知物质相态: {substance.phase!r}")
+
+    if not blocks:
+        return []
+    # 【实测修复：workers 必须为 False】这些块只是给 InitialPhreeqc 里的
+    # 注册/分配用的定义（后续由 InitialX2Module 搬到单元），不能在 worker
+    # 的 IPhreeqc 里执行：裸 SOLUTION/GAS_PHASE 块没有配套单元，执行后会在
+    # worker 状态里留下以"块号"为键的残留（probe：GAS_PHASE 30 → 键 30），
+    # 而 worker 的单元状态恰以紧凑序号为键 —— 稀疏映射下紧凑 8/9/10 就是
+    # 真实网格单元 100/120/140，残留的气相会溶进这些无关单元
+    # （实测 H2O2 单元 pH 1.847、Cl 0.0158，来自错挂的 HCl 块）。
+    status = rm.RunString(False, True, True, "\n".join(blocks))
+    if status != 0:
+        raise RuntimeError(f"登记物质 {substance.key!r} 的元素失败: status={status}")
+    rm.FindComponents()
+    updated = require_components(rm)
+    added = [name for name in updated if name not in current]
+    _chem_logger.info(
+        "物质 %s 按需登记元素: %s -> %s", substance.key,
+        sorted(current), updated)
+    return added
 
 
 def create_robust_phreeqcrm_instance(nxyz: int = DEFAULT_NXYZ, 
@@ -420,7 +702,15 @@ def create_robust_phreeqcrm_instance(nxyz: int = DEFAULT_NXYZ,
         
         # 单位设置
         rm.SetUnitsSolution(2)  # mol/L
-        rm.SetUnitsPPassemblage(1)
+        # 【本轮新增，实物实测依据】纯相 / 气体的单位用 0 号选项：
+        #   option 0（默认）：Mc = Mp × RV；RV = 1 L 时输入摩尔数就是单元摩尔数。
+        #   option 1：Mc = Mp × 孔隙度 × RV —— 探针 probe6 实测 P=0.3 时
+        #     输入 0.01 mol 的方解石在单元里只有 0.003 mol，差 3.3 倍。
+        # 现场新增固相时要求"放了多少摩尔就是多少摩尔"，所以显式选 0。
+        # （此前只写过 SetUnitsPPassemblage(1)，但当时全仓没有任何平衡相，
+        #   该选项从未生效过，改动不影响已有液体的化学结果。）
+        rm.SetUnitsPPassemblage(0)
+        rm.SetUnitsGasPhase(0)
         rm.SetUnitsExchange(1)
         
         _chem_logger.info("PHREEQCRM实例创建成功")
@@ -473,72 +763,49 @@ def setup_default_chemical_system(rm: PhreeqcRM) -> bool:
     # 1. 必须在 FindComponents 之前设置！
     rm.SetComponentH2O(False)
     try:
-        # 定义简化的化学系统（使用mol/L单位，避免水组分计算）
+        solid_phases = _substances.all_solid_phase_names()
+        gas_comps = _substances.all_gas_component_names()
+        custom_phases = _substances.custom_phase_definitions()
+
+        # 启动只定义水；其他元素在用户实际投放对应物质时再追加。
         input_string = """
-        SOLUTION 1 
+        SOLUTION 1
             units mol/L
-            temp 25.0 
+            temp 25.0
             pH 7.0
             density 1.0
         END
-        
-        SOLUTION 2 Simple Acidic
-            pH 3.0 charge
-            temp 25.0
-            units mol/L
-            Cl 0.01 as HCl
-        END
-        
-        SOLUTION 3 Simple Basic
-            pH 11.0 charge
-            temp 25.0
-            units mol/L
-            Na 0.01 as NaOH
-        END
 
-        # 4..7 只用来让 FindComponents 把 C / Fe 登记成组分（粒子播种需要
-        # SetConcentrations 里有这两列），同时作为液体 4..7 的可读定义。
-        # 启动时 1000 个单元仍然全部铺 SOLUTION 1（决策 D8），这几条不会被
-        # 分配给任何单元。
-        SOLUTION 4 Carbonic
-            units mol/L
-            temp 25.0
-            pH 5.6 charge
-            C 1.0e-3
-        END
+        PHASES
+%(custom_phases)s
 
-        SOLUTION 5 Bicarbonate
-            units mol/L
-            temp 25.0
-            pH 8.3 charge
-            C 1.0e-3
-            Na 1.0e-3
-        END
-
-        SOLUTION 6 Ferrous
-            units mol/L
-            temp 25.0
-            pH 5.0 charge
-            Fe(2) 1.0e-3
-        END
-
-        SOLUTION 7 Aerated
-            units mol/L
-            temp 25.0
-            pH 7.0 charge
-            O(0) 1.0e-3
-        END
-        
         SELECTED_OUTPUT 1
             -reset false
             -pH
             -pe
-            -molalities CO2 HCO3- CO3-2 Fe+2 Fe+3 O2
+            -water
+            -molalities %(species_names)s
+            -saturation_indices %(si_names)s
+            -equilibrium_phases %(eq_names)s
+            -gas %(gas_names)s
         END
-        """
-        
+        """ % {
+            'custom_phases': custom_phases,
+            'eq_names': " ".join(solid_phases),
+            'si_names': " ".join(solid_phases),
+            'gas_names': " ".join(gas_comps),
+            'species_names': " ".join(SELECTED_OUTPUT_SPECIES),
+        }
+        _chem_logger.info(
+            "化学输入仅注册中性水；%d 个自定义相定义待按需引用",
+            len(custom_phases.split("\n")) // 3 if custom_phases else 0)
+
         # 运行输入字符串
-        rm.RunString(True, True, True, input_string)
+        status = rm.RunString(True, True, True, input_string)
+        if status != 0:
+            raise RuntimeError(
+                "RunString 返回 %r：SOLUTION/PHASES/EQUILIBRIUM_PHASES/"
+                "GAS_PHASE/SELECTED_OUTPUT 定义被 PHREEQC 拒绝。" % (status,))
         # 识别化学组分
         rm.FindComponents()
         
@@ -568,6 +835,23 @@ def initialize_grid_distribution(rm: PhreeqcRM, nx: int = DEFAULT_NX,
     try:
         nxyz = nx * ny * nz
 
+        # 【本轮实测修复：孔隙度必须先于 InitialPhreeqcCell2Module】
+        # 单元中的水量 = 孔隙度 × 饱和度 × 代表体积，而这一乘积是在
+        # "把初始溶液装进单元"的那一刻定下来的。实测（probe8，用
+        # kgw = 溶解摩尔数 / 质量摩尔浓度 反推）：
+        #   SetPorosity(0.3) 在 InitialPhreeqcCell2Module **之前** → kgw=0.299
+        #   SetPorosity(0.3) 在 InitialPhreeqcCell2Module **之后** → kgw=0.0997
+        # 即旧顺序下单元实际跑在默认孔隙度 0.1 上（注释写 0.3，实际 0.1），
+        # 每单元水量只有 0.1 L。放置固体后溶解造成的浓度变化会因此放大 3 倍，
+        # 所以必须把物理参数整体挪到装载溶液之前。
+        rm.SetTimeStep(0.017)  # 17ms
+        rm.SetTemperature([25.0] * nxyz)
+        rm.SetPressure([1.0] * nxyz)
+        rm.SetPorosity([0.3] * nxyz)
+        rm.SetSaturationUser([1.0] * nxyz)
+        rm.SetRepresentativeVolume([1.0] * nxyz)
+        rm.SetComponentH2O(False)
+
         # 【决策 D8 —— 用户裁决：启动化学场改为全中性】
         # 原来的"空间分布策略"在启动时就把 180 个单元铺成酸性(溶液2)、
         # 80 个铺成碱性(溶液3)，于是 0 粒子时 pH 图层就有 2.04/11.95 的热区
@@ -576,8 +860,7 @@ def initialize_grid_distribution(rm: PhreeqcRM, nx: int = DEFAULT_NX,
         # 按该粒子的 fluid_type 赋予 —— 唯一入口是
         # CoupledSimulation.seed_particle_chemistry(ids, fluid_type)
         # （coupled_simulation.py:315，组分表 = phreeqc_config.WATER_COMPOSITIONS）。
-        # 溶液 2/3 的定义仍保留在 setup_default_chemical_system 的 RunString 里，
-        # 这里只是不再预铺；未改 phreeqc.dat 的任何化学内容。
+        # 其它溶液与元素在用户实际投放时按需登记，这里只铺中性水。
         for i in range(nxyz):
             rm.InitialPhreeqcCell2Module(1, [i])
 
@@ -590,15 +873,6 @@ def initialize_grid_distribution(rm: PhreeqcRM, nx: int = DEFAULT_NX,
             "网格化学初值布局完成: %d×%d×%d=%d 单元 —— 全部为背景溶液(溶液1，中性)。"
             "决策 D8：酸/碱不再预铺，只有点击生成粒子时才按 fluid_type 赋酸/碱性。",
             nx, ny, nz, nxyz)
-        
-        # 设置物理参数
-        rm.SetTimeStep(0.017)  # 17ms
-        rm.SetTemperature([25.0] * nxyz)
-        rm.SetPressure([1.0] * nxyz)
-        rm.SetPorosity([0.3] * nxyz)
-        rm.SetSaturationUser([1.0] * nxyz)
-        rm.SetRepresentativeVolume([1.0] * nxyz)
-        rm.SetComponentH2O(False)
 
         # 创建映射
         grid2chem = list(range(nxyz))
@@ -652,20 +926,34 @@ def get_chemical_status(rm: PhreeqcRM) -> Dict:
             'time_step': rm.GetTimeStep()
         }
 
-        # 【c3 更正】原来这段是 `selected_out[0].get('pH', [])` 再套一个裸 except，
-        # 而实测 GetSelectedOutput() 返回的是 ndarray（形状 (单元数, 列数)），
-        # [0] 是标量，根本没有 .get —— 于是每次都抛 AttributeError 被裸 except
-        # 吞掉，ph_data 恒为 []，看起来像"PHREEQC 没给 pH"，实际是读法写错。
-        # 现在按实测结构取列，并把真实原因记下来，不再用空列表掩盖。
+        # SelectedOutput 的一维 API 返回值是列主序，必须先按 API 行列数还原。
         try:
-            n_sel = int(rm.GetSelectedOutputCount())
+            n_outputs = int(rm.GetSelectedOutputCount())
             headings = [str(h) for h in rm.GetSelectedOutputHeadings()]
-            status['selected_output_count'] = n_sel
+            status['selected_output_count'] = 0
             status['selected_output_headings'] = headings
-            if n_sel > 0 and 'pH' in headings:
+            if n_outputs > 0 and 'pH' in headings:
                 so = np.asarray(rm.GetSelectedOutput(), dtype=np.float64)
+                n_rows = int(rm.GetSelectedOutputRowCount())
+                n_cols = int(rm.GetSelectedOutputColumnCount())
+                status['selected_output_count'] = n_cols
+                if n_cols != len(headings):
+                    raise ValueError(
+                        f"SelectedOutput 列数 {n_cols} != 标题数 {len(headings)}")
                 if so.ndim == 1:
-                    so = so.reshape((-1, 1))
+                    if so.size != n_rows * n_cols:
+                        raise ValueError(
+                            f"SelectedOutput 长度 {so.size} != {n_rows}×{n_cols}")
+                    so = so.reshape((n_cols, n_rows)).T
+                elif so.ndim == 2:
+                    if so.shape == (n_cols, n_rows):
+                        so = so.T
+                    elif so.shape != (n_rows, n_cols):
+                        raise ValueError(
+                            f"SelectedOutput 形状 {so.shape} 与 "
+                            f"{n_rows}×{n_cols} 不符")
+                else:
+                    raise ValueError(f"SelectedOutput 维数非法: {so.ndim}")
                 status['ph_data'] = so[:, headings.index('pH')]
             else:
                 status['ph_data'] = np.zeros(0, dtype=np.float64)

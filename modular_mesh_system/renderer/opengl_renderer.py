@@ -101,6 +101,17 @@ class OpenGLRenderer:
         self.particle_count = 0
         self.colored_particle_count = 0  # 颜色 VBO 里已写入多少个粒子的颜色
 
+        # 静止固体 / 气泡独立于 SSFR 粒子缓冲，避免改变水面半径与厚度。
+        self.phase_prog = None
+        self.phase_vbo = None
+        self.phase_vao = None
+        self.phase_count = 0
+        self.gas_count = 0
+        self.solid_positions = np.zeros((0, 3), dtype=np.float32)
+        self.solid_radii = np.zeros(0, dtype=np.float32)
+        self.gas_positions = np.zeros((0, 3), dtype=np.float32)
+        self.gas_radii = np.zeros(0, dtype=np.float32)
+
         # ssfr passes
         self.bilateral_prog = None
         self.quad_vao_bilateral = None
@@ -616,6 +627,53 @@ class OpenGLRenderer:
         }
         '''
 
+        phase_vs = r'''
+        #version 330
+        uniform mat4 projection;
+        uniform mat4 view;
+        uniform float u_viewport_h;
+        layout(location=0) in vec3 in_pos;
+        layout(location=1) in float in_radius;
+        layout(location=2) in float in_kind;
+        layout(location=3) in vec3 in_color;
+        out vec3 v_color;
+        out float v_kind;
+        void main() {
+            vec4 view_pos = view * vec4(in_pos, 1.0);
+            gl_Position = projection * view_pos;
+            float z = max(-view_pos.z, 1e-4);
+            float r_px = projection[1][1] * in_radius / z * (u_viewport_h * 1.2);
+            gl_PointSize = clamp(1.5 * r_px, 2.0, 512.0);
+            v_color = in_color;
+            v_kind = in_kind;
+        }
+        '''
+        phase_fs = r'''
+        #version 330
+        uniform vec3 u_light_dir;
+        in vec3 v_color;
+        in float v_kind;
+        out vec4 frag_color;
+        void main() {
+            vec2 p = gl_PointCoord * 2.0 - 1.0;
+            float r2 = dot(p, p);
+            if (r2 > 1.0) discard;
+            vec3 n = normalize(vec3(p.x, -p.y, sqrt(max(0.0, 1.0 - r2))));
+            if (v_kind < 0.5) {
+                float diffuse = 0.35 + 0.65 * max(dot(n, u_light_dir), 0.0);
+                float spec = pow(max(dot(reflect(-u_light_dir, n), vec3(0.0, 0.0, 1.0)), 0.0), 28.0);
+                frag_color = vec4(v_color * diffuse + vec3(spec * 0.35), 1.0);
+            } else {
+                float rim = pow(1.0 - n.z, 2.2);
+                float highlight = pow(max(dot(n, normalize(vec3(-0.45, 0.65, 0.75))), 0.0), 42.0);
+                vec3 color = mix(vec3(0.72, 0.88, 0.96), vec3(0.96, 0.99, 1.0), rim);
+                color += highlight * vec3(0.8);
+                float alpha = 0.07 + rim * 0.48 + highlight * 0.35;
+                frag_color = vec4(color, alpha);
+            }
+        }
+        '''
+
         # Compile programs
         self.particle_depth_prog = self.ctx.program(vertex_shader=particle_vs, fragment_shader=particle_depth_fs)
         self.particle_thick_prog = self.ctx.program(vertex_shader=particle_vs, fragment_shader=particle_thick_fs)
@@ -623,6 +681,7 @@ class OpenGLRenderer:
         self.bilateral_prog = self.ctx.program(vertex_shader=quad_vs, fragment_shader=bilateral_fs)
         self.composite_prog = self.ctx.program(vertex_shader=quad_vs, fragment_shader=comp_fs)
         self.shadow_prog = self.ctx.program(vertex_shader=shadow_vs, fragment_shader=shadow_fs)
+        self.phase_prog = self.ctx.program(vertex_shader=phase_vs, fragment_shader=phase_fs)
 
         # Fullscreen quad
         quad = np.array([
@@ -654,6 +713,13 @@ class OpenGLRenderer:
         
         # 初始化彩色粒子资源
         self._init_color_particle_resources()
+
+        phase_capacity = int(CONFIG.MAX_PARTICLES) + 256
+        self.phase_vbo = self.ctx.buffer(reserve=phase_capacity * 8 * 4)
+        self.phase_vao = self.ctx.vertex_array(
+            self.phase_prog,
+            [(self.phase_vbo, '3f 1f 1f 3f', 'in_pos', 'in_radius',
+              'in_kind', 'in_color')])
 
     def update_mesh_data(self, vertices, triangles):
         """Update mesh vertex and index data - GPU优化版"""
@@ -1049,6 +1115,58 @@ class OpenGLRenderer:
 
         return colors
 
+    _CONCENTRATION_LUT = None
+
+    @classmethod
+    def _concentration_colormap(cls, normalized: np.ndarray) -> np.ndarray:
+        if cls._CONCENTRATION_LUT is None:
+            n = np.linspace(0.0, 1.0, 256, dtype=np.float32)
+            low = n < 0.5
+            r = np.where(low, 510.0 * n, 255.0 * (2.0 * n - 0.5))
+            g = np.where(low, 510.0 * n, 255.0 * (2.0 - 2.0 * n))
+            b = np.where(low, 255.0 * (1.0 - 2.0 * n), 0.0)
+            cls._CONCENTRATION_LUT = np.clip(
+                np.stack([r, g, b], axis=-1), 0.0, 255.0).astype(np.uint8)
+        idx = np.clip(normalized * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
+        return cls._CONCENTRATION_LUT[idx].astype(np.float32) / 255.0
+
+    def convert_concentration_to_color(
+            self, values: np.ndarray, log_scale: bool = True) -> np.ndarray:
+        """把非负浓度映射为蓝→绿→红；NaN/Inf/负值表示无数据。"""
+        if values is None or len(values) == 0:
+            return np.zeros((0, 3), dtype=np.float32)
+        arr = np.asarray(values, dtype=np.float64).ravel()
+        valid = np.isfinite(arr) & (arr >= 0.0)
+        colors = np.empty((arr.size, 3), dtype=np.float32)
+        colors[:] = np.asarray(self.NO_DATA_RGB, dtype=np.float32)
+        if not np.any(valid):
+            return colors
+
+        transformed = np.zeros(arr.size, dtype=np.float64)
+        normalized = np.zeros(arr.size, dtype=np.float64)
+        if log_scale:
+            positive = valid & (arr > 0.0)
+            transformed[positive] = np.log10(arr[positive])
+            if np.any(positive):
+                vmin = float(np.min(transformed[positive]))
+                vmax = float(np.max(transformed[positive]))
+                if vmax > vmin:
+                    normalized[positive] = np.clip(
+                        (transformed[positive] - vmin) / (vmax - vmin), 0.0, 1.0)
+                else:
+                    normalized[positive] = 0.5
+        else:
+            transformed[valid] = arr[valid]
+            vmin = float(np.min(transformed[valid]))
+            vmax = float(np.max(transformed[valid]))
+            if vmax > vmin:
+                normalized[valid] = np.clip(
+                    (transformed[valid] - vmin) / (vmax - vmin), 0.0, 1.0)
+            elif vmax > 0.0:
+                normalized[valid] = 0.5
+        colors[valid] = self._concentration_colormap(normalized[valid])
+        return colors
+
     def _create_vertex_data(self, vertices, triangles):
         """
         更快/更正确的法线计算版本
@@ -1104,6 +1222,85 @@ class OpenGLRenderer:
         vertex_data[:, 3:] = normals
         return vertex_data
 
+    def update_static_solids(self, positions: np.ndarray, radii: np.ndarray):
+        """保存 worker 传来的可见固体副本；GL 写入留在渲染线程。"""
+        pos = np.asarray(positions, dtype=np.float32)
+        rad = np.asarray(radii, dtype=np.float32)
+        if pos.ndim != 2 or pos.shape[1] != 3 or rad.shape != (len(pos),):
+            raise ValueError(f"固体数据形状错误: positions={pos.shape}, radii={rad.shape}")
+        if not np.isfinite(pos).all() or not np.isfinite(rad).all() or np.any(rad <= 0.0):
+            raise ValueError("固体位置或半径含 NaN/Inf/非正数")
+        self.solid_positions = pos.copy()
+        self.solid_radii = rad.copy()
+
+    def update_gas_bubbles(self, positions: np.ndarray, radii: np.ndarray):
+        """保存 worker 传来的气泡副本；真正的 GL 写入留在渲染线程。"""
+        pos = np.asarray(positions, dtype=np.float32)
+        rad = np.asarray(radii, dtype=np.float32)
+        if pos.ndim != 2 or pos.shape[1] != 3 or rad.shape != (len(pos),):
+            raise ValueError(f"气泡数据形状错误: positions={pos.shape}, radii={rad.shape}")
+        if not np.isfinite(pos).all() or not np.isfinite(rad).all() or np.any(rad <= 0.0):
+            raise ValueError("气泡位置或半径含 NaN/Inf/非正数")
+        self.gas_positions = pos.copy()
+        self.gas_radii = rad.copy()
+
+    def _upload_phase_particles(self) -> None:
+        n_solid = int(len(self.solid_positions))
+        n_gas = int(len(self.gas_positions))
+        total = n_solid + n_gas
+        self.phase_count = n_solid
+        self.gas_count = n_gas
+        if total == 0 or self.phase_vbo is None:
+            return
+        data = np.empty((total, 8), dtype=np.float32)
+        if n_solid:
+            data[:n_solid, 0:3] = self.solid_positions
+            data[:n_solid, 3] = self.solid_radii
+            data[:n_solid, 4] = 0.0
+            shade = np.linspace(0.38, 0.52, n_solid, dtype=np.float32)[:, None]
+            data[:n_solid, 5:8] = shade
+        if n_gas:
+            data[n_solid:, 0:3] = self.gas_positions
+            data[n_solid:, 3] = self.gas_radii
+            data[n_solid:, 4] = 1.0
+            data[n_solid:, 5:8] = (0.82, 0.93, 0.98)
+        self.phase_vbo.write(data)
+
+    def _render_phase_overlay(self, width: int, height: int, projection,
+                              view, screen_fbo) -> None:
+        if self.phase_prog is None or self.phase_vao is None:
+            return
+        self._upload_phase_particles()
+        if self.phase_count + self.gas_count == 0:
+            return
+        screen_fbo.use()
+        self.ctx.viewport = (0, 0, width, height)
+        self.ctx.enable(moderngl.DEPTH_TEST)
+        self.ctx.enable(moderngl.BLEND)
+        self.ctx.enable(moderngl.PROGRAM_POINT_SIZE)
+        self.ctx.depth_mask = True
+        # 深度由各渲染入口在合成水之前统一清到 1。这里绝不能再 clear：
+        # 本机 moderngl 实测 depth-only clear 会连带把颜色缓冲清成黑屏，
+        # 刚合成的液体会被整屏擦掉，只剩固体/气体。
+        self.ctx.blend_func = moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA
+        try:
+            prog = self.phase_prog
+            prog['projection'].write(projection.astype(np.float32).tobytes())
+            prog['view'].write(view.astype(np.float32).tobytes())
+            prog['u_viewport_h'].value = float(height)
+            light_dir = self.light_pos - self.light_target
+            light_dir = light_dir / (np.linalg.norm(light_dir) + 1.0e-8)
+            prog['u_light_dir'].value = tuple(light_dir.astype(np.float32).tolist())
+            if self.phase_count:
+                self.phase_vao.render(moderngl.POINTS, vertices=self.phase_count)
+            if self.gas_count:
+                self.ctx.depth_mask = False
+                self.phase_vao.render(moderngl.POINTS, vertices=self.gas_count,
+                                      first=self.phase_count)
+        finally:
+            self.ctx.depth_mask = True
+            self.ctx.disable(moderngl.DEPTH_TEST)
+
     def render(self, width, height, screen_fbo=None):
         """Render the scene"""
         if not self.ctx:
@@ -1114,21 +1311,15 @@ class OpenGLRenderer:
             return
 
         # Original mesh rendering logic
-        self.ctx.enable(moderngl.PROGRAM_POINT_SIZE)
-        # self.ctx.enable(moderngl.DEPTH_TEST)
-        self.ctx.enable(moderngl.BLEND)
-        self.ctx.blend_func = moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA
-        self.ctx.clear(0.1, 0.1, 0.15, 1.0)
-
-        fbo = self.ctx.detect_framebuffer()
-        fbo.use()
-
-        if self.vao is None or self.index_count == 0:
-            return
-
         projection = create_perspective_matrix(60.0, width / height, 0.1, 100.0)
-        cam_pos = calculate_camera_position(self.camera_distance, self.camera_angle_x, self.camera_angle_y, self.camera_target)
-        view = create_lookat_matrix(cam_pos, self.camera_target, [0.0, 1.0, 0.0])
+        cam_pos = calculate_camera_position(
+            self.camera_distance,
+            self.camera_angle_x,
+            self.camera_angle_y,
+            self.camera_target,
+        )
+        view = create_lookat_matrix(
+            cam_pos, self.camera_target, [0.0, 1.0, 0.0])
         model = np.eye(4, dtype=np.float32)
 
         self.prog['projection'].write(projection.astype('f4').tobytes())
@@ -1136,15 +1327,26 @@ class OpenGLRenderer:
         self.prog['model'].write(model.astype('f4').tobytes())
         self.prog['light_pos'].value = (5.0, 8.0, 5.0)
         self.prog['camera_pos'].value = tuple(cam_pos)
-
-        # Water material parameters
         self.prog['water_color'].value = CONFIG.WATER_COLOR
         self.prog['alpha_base'].value = CONFIG.ALPHA_BASE
         self.prog['fresnel_power'].value = CONFIG.FRESNEL_POWER
         self.prog['spec_power'].value = CONFIG.SPEC_POWER
         self.prog['absorption'].value = 2.0
 
-        self.vao.render(moderngl.TRIANGLES, vertices=self.index_count)
+        self.ctx.enable(moderngl.PROGRAM_POINT_SIZE)
+        # self.ctx.enable(moderngl.DEPTH_TEST)
+        self.ctx.enable(moderngl.BLEND)
+        self.ctx.blend_func = moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA
+        self.ctx.depth_mask = True
+        self.ctx.clear(0.1, 0.1, 0.15, 1.0, depth=1.0)
+
+        fbo = self.ctx.detect_framebuffer()
+        fbo.use()
+
+        if self.vao is not None and self.index_count > 0:
+            self.vao.render(moderngl.TRIANGLES, vertices=self.index_count)
+        self._render_phase_overlay(width, height, projection, view,
+                                   screen_fbo or fbo)
 
     def _render_ssfr(self, width: int, height: int, screen_fbo):
         self._ensure_ssfr_targets(width, height)
@@ -1272,12 +1474,15 @@ class OpenGLRenderer:
             self.shadow_vao.render(mode=moderngl.POINTS, vertices=self.particle_count)
 
         # Pass 5 - Composite
+        if screen_fbo is None:
+            screen_fbo = self.ctx.detect_framebuffer()
         screen_fbo.use()
         self.ctx.viewport = (0, 0, width, height)
         self.ctx.disable(moderngl.DEPTH_TEST)
         self.ctx.enable(moderngl.BLEND)
         self.ctx.blend_func = (moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA)
-        self.ctx.clear(0.06, 0.08, 0.12, 1.0)
+        self.ctx.depth_mask = True
+        self.ctx.clear(0.06, 0.08, 0.12, 1.0, depth=1.0)
 
         cp = self.composite_prog
 
@@ -1327,6 +1532,10 @@ class OpenGLRenderer:
         cp['u_use_particle_color'].value = use_particle_color
 
         self.quad_vao_comp.render(moderngl.TRIANGLES, vertices=6)
+        if screen_fbo is None:
+            screen_fbo = self.ctx.detect_framebuffer()
+        self._render_phase_overlay(width, height, projection, view,
+                                   screen_fbo)
 
     def render_default_scene(self, width, height):
         """渲染默认场景"""
@@ -1367,7 +1576,8 @@ class OpenGLRenderer:
             'bilateral_prog', 'quad_vao_bilateral', 'quad_vao_comp',
             # 新增的彩色粒子资源
             'color_particle_fbo', 'color_particle_color_tex', 'color_particle_depth_tex',
-            'particle_vao_colored', 'particle_color_prog', 'particle_color_vbo'
+            'particle_vao_colored', 'particle_color_prog', 'particle_color_vbo',
+            'phase_vao', 'phase_vbo', 'phase_prog',
         ]
 
         for attr_name in resources:

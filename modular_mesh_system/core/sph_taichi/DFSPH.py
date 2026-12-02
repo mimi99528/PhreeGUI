@@ -2,6 +2,18 @@ import taichi as ti
 from .sph_base import SPHBase
 
 
+# 流体速度硬上限（sim 单位/秒；1 unit = 0.1 m，所以 6 ≈ 0.6 m/s）。
+# 【为什么需要】用户投放的静止固体（Akinci2012 边界粒子）下沉穿入水面时，
+# 水会被挤进边界点阵内部。边界粒子对密度的贡献是固定的，速度无法把它
+# 消掉 —— 密度约束在这种情况下无解，压力/散度迭代会一直往速度里加冲量，
+# 实测能把水推到 200~430 unit/s（整片水飞出容器、撞上盒盖）。这是"往
+# 水里扔小苏打→盐酸炸开"的真正原因（纯物理微复现 _scratch_static_entry_
+# physics.py 已复现：只下沉、不传送也打爆）。
+# 正常流动远低于此值（静置 mean|v|≈0.017，倾泻峰值约 6），因此硬上限
+# 只截断病态解，不影响正常物理；CFL 的 2.4x 余量也仍然成立。
+MAX_FLUID_SPEED = 6.0
+
+
 class DFSPHSolver(SPHBase):
     def __init__(self, particle_system):
         super().__init__(particle_system)
@@ -132,6 +144,10 @@ class DFSPHSolver(SPHBase):
             if self.ps.is_dynamic[p_i]:
                 if self.ps.is_dynamic_rigid_body(p_i):
                     self.ps.v[p_i] += self.dt[None] * self.ps.acceleration[p_i]
+                # 最终防线：见模块顶部 MAX_FLUID_SPEED 的说明。
+                speed = self.ps.v[p_i].norm()
+                if speed > MAX_FLUID_SPEED:
+                    self.ps.v[p_i] *= MAX_FLUID_SPEED / speed
                 self.ps.x[p_i] += self.dt[None] * self.ps.v[p_i]
     
 
