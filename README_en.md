@@ -61,7 +61,7 @@ This project is licensed under the **GNU General Public License v3.0** — see t
 ## 📬 Contact
 
 - **Author**: mimi
-- **Email**: [mimi99258@outlook.com](mailto:mimi99258@outlook.com)
+- **Email**: [mimi99528@outlook.com](mailto:mimi99528@outlook.com)
 
 ---
 *Made with ❤️ and 🤖 by mimi*
