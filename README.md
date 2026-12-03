@@ -74,4 +74,4 @@ PHREEGUI_PHYSICS_BACKEND=cpu python launch_coupled_simulation.py
 
 ## 📬 联系
 
-- 作者：mimi - @email mimi99258@outlook.com
+- 作者：mimi - @email mimi99528@outlook.com
