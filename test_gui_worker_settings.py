@@ -420,5 +420,244 @@ class TestTemperatureHeatMap(unittest.TestCase):
                         "其余 25 °C 的格子应保持在最冷端")
 
 
+class _ResetStubMesh:
+    """`worker.reset_all()` 只用到 `clear_all()`：记录调用顺序，可配置成抛错。"""
+
+    def __init__(self, order=None, removed=12, raises=None):
+        self.order = order
+        self.removed = removed
+        self.raises = raises
+        self.clear_calls = 0
+
+    def clear_all(self):
+        self.clear_calls += 1
+        if self.order is not None:
+            self.order.append("mesh")
+        if self.raises is not None:
+            raise self.raises
+        return self.removed
+
+
+@unittest.skipIf(_GUI_IMPORT_ERROR is not None,
+                 f"GUI 依赖不可用: {_GUI_IMPORT_ERROR}")
+class TestWorkerResetAll(unittest.TestCase):
+    """`worker.reset_all()`：清场顺序、ack、失败语义与"回到开机基线"。
+
+    不起线程、不碰 PhreeqcRM（rm 侧清空的真机验证在 `test_reset_state.py`，
+    后端清空在 `test_clear_all.py`）。这里要证明的是 worker 这一层的编排。
+    """
+
+    def _make(self, mesh, with_sim=True):
+        from unittest.mock import MagicMock
+        worker = gui.SimulationWorker()
+        worker.main_window = SimpleNamespace(mesh_system=mesh)
+        # MagicMock 只为让 reset_state/_apply_chem_settings 走得动；
+        # 它干了什么是 test_reset_state.py 的事。
+        worker.coupled_sim = MagicMock() if with_sim else None
+        events = []
+        worker.reset_completed.connect(lambda ok, msg: events.append(("ack", ok, msg)))
+        worker.error_occurred.connect(lambda msg: events.append(("error", msg)))
+        worker.particles_updated.connect(
+            lambda arr: events.append(("particles", int(len(arr)))))
+        return worker, events
+
+    def test_clears_in_order_and_acks(self):
+        order = []
+        mesh = _ResetStubMesh(order=order)
+        worker, events = self._make(mesh)
+        worker.is_running = True
+        worker.simulation_timer = None       # 线程归属：单测里没有定时器
+        worker._solid_batches.append({"pos_by_pid": {}})
+        worker._bubbles.append({"x": 1})
+        worker._pending_bubble_clusters.append({"y": 2})
+        worker._bubble_serial = 7
+        worker._failure_reported = True
+        for key in worker.ph_accounting:
+            worker.ph_accounting[key] = 5
+        worker.heater_enabled = True         # 用户改过的设备设置
+        worker.vessel_mode = "closed"
+
+        worker.reset_all()
+
+        self.assertEqual(order, ["mesh"], "必须先清物理：reset_state 的前置条件是 0 粒子")
+        self.assertEqual(mesh.clear_calls, 1)
+        self.assertEqual(worker.coupled_sim.reset_state.call_count, 1)
+        self.assertFalse(worker.is_running)
+        self.assertEqual(worker._solid_batches, [])
+        self.assertEqual(worker._bubbles, [])
+        self.assertEqual(worker._pending_bubble_clusters, [])
+        self.assertEqual(worker._bubble_serial, 0)
+        self.assertFalse(worker._failure_reported)
+        self.assertTrue(all(v == 0 for v in worker.ph_accounting.values()))
+        # 裁决 3：设备设置回到开机基线，不只是清运行状态
+        self.assertFalse(worker.heater_enabled)
+        self.assertEqual(worker.vessel_mode, "open")
+        self.assertEqual(dict(worker.liquid_molarity), {})
+        acks = [e for e in events if e[0] == "ack"]
+        self.assertEqual(len(acks), 1)
+        self.assertTrue(acks[0][1], acks[0][2])
+        self.assertIn("12 个粒子", acks[0][2])
+        # 空粒子帧必须在 ack 之前发出：queued 信号按发射顺序投递，
+        # 主线程收到 ack 时界面数据已经先是空的，不会被旧帧刷回去。
+        kinds = [e[0] for e in events]
+        self.assertLess(kinds.index("particles"), kinds.index("ack"))
+        self.assertIn(("particles", 0), events)
+
+    def test_tolerates_missing_coupled_sim(self):
+        """启动初始化还没跑完时也能重置：没有化学状态可清，但不是错误。"""
+        mesh = _ResetStubMesh()
+        worker, events = self._make(mesh, with_sim=False)
+        worker.reset_all()
+        acks = [e for e in events if e[0] == "ack"]
+        self.assertEqual(len(acks), 1)
+        self.assertTrue(acks[0][1], acks[0][2])
+        self.assertIn("化学系统尚未就绪", acks[0][2])
+        self.assertFalse([e for e in events if e[0] == "error"])
+
+    def test_backend_failure_acks_false_and_keeps_scene(self):
+        """决策 D4：清场失败不能装作成功。ack 带 False + error_occurred。"""
+        mesh = _ResetStubMesh(raises=RuntimeError("taichi 清空失败"))
+        worker, events = self._make(mesh)
+        worker.heater_enabled = True
+        worker.reset_all()
+        acks = [e for e in events if e[0] == "ack"]
+        self.assertEqual(len(acks), 1)
+        self.assertFalse(acks[0][1])
+        self.assertIn("taichi 清空失败", acks[0][2])
+        self.assertEqual([e[1] for e in events if e[0] == "error"],
+                         [acks[0][2]], "同一个原因只报一次")
+        self.assertNotIn("particles", [e[0] for e in events],
+                         "清空失败就不该补发空帧，界面要保留现场")
+
+    def test_missing_backend_acks_false(self):
+        worker, events = self._make(_ResetStubMesh())
+        worker.main_window = SimpleNamespace()      # 还没有 mesh_system
+        worker.reset_all()
+        acks = [e for e in events if e[0] == "ack"]
+        self.assertFalse(acks[0][1])
+        self.assertIn("物理后端尚未就绪", acks[0][2])
+
+    def test_default_baseline_follows_ui_injection(self):
+        """重置基线必须是"界面补发之后"的值，否则重置会悄悄改慢仿真。
+
+        开机时界面会补发 substeps=4（worker 字面量是 3）与加热 300 W
+        （worker 字面量 0 W）。按 `__init__` 那份恢复就等于每次重置改一次速度。
+        """
+        worker = gui.SimulationWorker()
+        self.assertEqual(int(worker._default_settings["physics_substeps"]),
+                         int(worker.physics_substeps))
+        worker.physics_substeps = 4
+        worker.heater_power_w = 300.0
+        worker.capture_default_settings()
+        worker.physics_substeps = 3
+        worker.heater_power_w = 0.0
+        worker._restore_default_settings()
+        self.assertEqual(int(worker.physics_substeps), 4)
+        self.assertAlmostEqual(float(worker.heater_power_w), 300.0)
+
+
+@unittest.skipIf(_GUI_IMPORT_ERROR is not None,
+                 f"GUI 依赖不可用: {_GUI_IMPORT_ERROR}")
+class TestResetUiAckOrdering(unittest.TestCase):
+    """界面只在收到 ack 后才归零；确认框、看门狗与失败路径。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def _make_window(self):
+        from unittest.mock import patch
+        patches = [
+            patch.object(gui.CoupledSimulationMainWindow,
+                         "initialize_chemistry_system", lambda self: None),
+            patch.object(gui.CoupledSimulationMainWindow,
+                         "setup_simulation_thread", lambda self: None),
+            patch.object(gui.CoupledSimulationMainWindow,
+                         "create_right_panel", lambda self: QWidget()),
+            patch.object(gui.CoupledSimulationMainWindow,
+                         "create_substance_dock", lambda self: None),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        win = gui.CoupledSimulationMainWindow()
+        self.addCleanup(win.deleteLater)
+        # setup_simulation_thread 被 patch 掉了，这里给个占位 worker，
+        # reset_simulation 只用它判空，真正的清空由测试手动喂 ack。
+        win.simulation_worker = object()
+        return win
+
+    def _dirty(self, win):
+        win.on_simulation_update({"frame": 12, "n_particles": 37,
+                                  "chemical_step": True, "chem_time": 4.0})
+        win.last_ph_data = np.zeros(5)
+        win.heater_check.setChecked(True)
+        win.heater_power_spin.setValue(900.0)
+        win.speed_slider.setValue(20)
+        self.assertEqual(win.particle_label.text(), "37")
+
+    def test_ui_zeroes_only_after_ack(self):
+        win = self._make_window()
+        self._dirty(win)
+        requests = []
+        win.worker_reset_requested.connect(lambda: requests.append("reset"))
+
+        win.reset_simulation()
+
+        self.assertEqual(requests, ["reset"])
+        # 关键断言：请求已发出，但界面一个数字都没动（旧帧还在路上）
+        self.assertEqual(win.particle_label.text(), "37")
+        self.assertEqual(win.frame_label.text(), "12")
+        self.assertTrue(win._reset_watchdog.isActive(), "8 s 看门狗必须起表")
+        self.assertFalse(win.reset_btn.isEnabled(), "RESETTING 期间按钮全禁用")
+        self.assertTrue(win.heater_check.isChecked(),
+                        "设备控件也要等 ack 才动，否则旧帧会把界面刷回去")
+
+        win.on_reset_completed(True, "已重置：37 个粒子已清空")
+
+        self.assertFalse(win._reset_watchdog.isActive(), "ack 到了就要停表")
+        self.assertEqual(win.particle_label.text(), "0")
+        self.assertEqual(win.frame_label.text(), "0")
+        self.assertIsNone(win.last_ph_data)
+        self.assertEqual(win.inventory_table.rowCount(), 0)
+        # 裁决 3：设备控件回到开机快照，且沿控件自己的信号重新下发
+        self.assertFalse(win.heater_check.isChecked())
+        self.assertAlmostEqual(win.heater_power_spin.value(),
+                               float(win._default_control_values["heater_power_spin"]))
+        self.assertEqual(int(win.speed_slider.value()),
+                         int(win._default_control_values["speed_slider"]))
+        self.assertEqual(win.speed_label.text(), "1.0x")
+        self.assertTrue(win.start_btn.isEnabled())
+        self.assertFalse(win.stop_btn.isEnabled())
+        self.assertIn("已重置", win.status_bar.currentMessage())
+
+    def test_failure_ack_keeps_the_scene(self):
+        win = self._make_window()
+        self._dirty(win)
+        win.on_reset_completed(False, "重置失败：RuntimeError: 清空失败")
+        self.assertEqual(win.particle_label.text(), "37", "失败时不能显示假干净的 0")
+        self.assertIsNotNone(win.last_ph_data)
+        self.assertTrue(win.heater_check.isChecked(), "失败时设备设置也不动")
+        self.assertFalse(win._reset_watchdog.isActive())
+        self.assertIn("重置失败", win.status_bar.currentMessage())
+
+    def test_watchdog_timeout_does_not_pretend_success(self):
+        win = self._make_window()
+        self._dirty(win)
+        win.reset_simulation()
+        self.assertTrue(win._reset_watchdog.isActive())
+        win._on_reset_timeout()
+        self.assertEqual(win.particle_label.text(), "37")
+        self.assertIn("重置超时", win.status_bar.currentMessage())
+        self.assertTrue(win.reset_btn.isEnabled(), "超时后要能重试")
+
+    def test_requests_are_refused_before_worker_exists(self):
+        win = self._make_window()
+        win.simulation_worker = None
+        win.reset_simulation()
+        self.assertIn("仿真线程尚未就绪", win.status_bar.currentMessage())
+        self.assertFalse(win._reset_watchdog.isActive())
+
+
 if __name__ == "__main__":
     unittest.main()

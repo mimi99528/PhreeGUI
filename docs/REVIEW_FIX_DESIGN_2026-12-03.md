@@ -147,10 +147,10 @@
 
 | 后端 | 重置动作 |
 |---|---|
-| Taichi | `ps.particle_num[None]=_n_boundary`（墙粒子 `[0,_n_boundary)` 原样保留）；`ps.fluid_particle_num=0`；`_static_count=0`；`static_particle_count=0`；`_static_pid_mask[:]=False`；`_static_row_by_pid.clear()`；`_fluid_type_by_id[:]=0`；`current_frame=0`；`last_mesh_update=-MC_MESH_UPDATE_INTERVAL`；`_dev_n=-1`；`_v_max=0`/`_cfl_age=8`（否则清掉的高速粒子留下的 max|v| 会继续压低 CFL 步长）；`sync_particle_data()` 后断言 `current_particle_num==0 && static_particle_count==0`。实测（`test_clear_all.py`，真 CUDA 后端）：清空返回 13、`particle_num` 退回 `_n_boundary`（墙一根不少）、重新投放的 id 从 `_n_boundary` 重新开始 |
+| Taichi | 按 **pid** 挑出墙行（`pid < _n_boundary`）交给新内核 `ps.compact_particles(src_of_dst)` 压紧到 `[0,_n_boundary)` 并写回 `particle_num`；`ps.fluid_particle_num=0`；`_static_count=0`；`static_particle_count=0`；`_static_pid_mask[:]=False`；`_static_row_by_pid.clear()`；`_fluid_type_by_id[:]=0`；`current_frame=0`；`last_mesh_update=-MC_MESH_UPDATE_INTERVAL`；`_dev_n=-1`；`_v_max=0`/`_cfl_age=8`（否则清掉的高速粒子留下的 max|v| 会继续压低 CFL 步长）；`sync_particle_data()` 后断言 `current_particle_num==0 && static_particle_count==0`。实测（`test_clear_all.py`，真 CUDA 后端，`_n_boundary`=14976）：投放 8 流体 + 5 静止固体、**先跑两步物理**再清空，返回 13、`particle_num` 退回 14976、墙粒子位置逐位不变、重新投放的 id 从 `_n_boundary` 重新开始 |
 | CPU | `fm.setNumActiveParticles0(0)` → `fm.reset()`（把邻域点集 resize 到 0）→ `performNeighborhoodSearch()` → `sync_particle_data()`；`_skip_physics_count=0`；`current_frame=0`；`last_mesh_update` 复位 |
 
-> 注意：Taichi 的用户粒子全部在墙粒子行之后，所以"切到 `_n_boundary`"是一刀清空，不会碰容器墙。**绝不能只把 `fluid_particle_num` 置 0**——`sync_particle_data` 是按 `material_fluid` 过滤导出的（`taichi:766`），流体行还在数组里就仍会被导出、仍会被渲染。
+> 注意：**不能靠"把 `particle_num` 切回 `_n_boundary`"清空**。`add_particles` 确实把用户粒子追加在墙段之后，但 `solver.step()` 开头就调 `ps.initialize_particle_system()` → `counting_sort` 按网格格重排**全部**行，一帧之后用户粒子的行号已经散进墙段里。实测（投 27 个、跑 5 步）：把 `particle_num` 从 15003 切到 14976 之后 `sync_particle_data()` 仍导出 27 个流体——砍掉的是 27 行随机（多半是墙）行，留下的正是那 27 个用户粒子；未跑物理步时截断"碰巧"正确。所以判据只能用 pid（`pid < _n_boundary` 就是墙，pid 穿过每一次 sort 都不变）。**绝不能只把 `fluid_particle_num` 置 0**——`sync_particle_data` 是按 `material_fluid` 过滤导出的（`taichi:766`），流体行还在数组里就仍会被导出、仍会被渲染。
 
 #### D. 渲染器
 
@@ -248,7 +248,7 @@ def truncate_particles(self, n_active: int) -> None: ...   # 为撤销准备（�
 
 - **Taichi `clear_all`**：按 §3.2-C 逐项执行。墙粒子计数 `_n_boundary` 只在 `__init__` 建立一次（`:271`），重置不改它。
 - **CPU `clear_all`**：`fm.setNumActiveParticles0(0)`；`fm.reset()`（`FluidModel::reset` 内部会 `resize_point_set(...,0)` 并把 id 重写成行号，`mesh_system.py:816-820` 的注释已记录这一行为）；再 `performNeighborhoodSearch()` + `sync_particle_data()`。CPU 后端没有静止固体（`add_static_particles` 直接硬失败，`:886-897`），无需清静态。
-- **Taichi 的坑**：不要为重置去"删粒子数组"——Taichi 没有 remove API；重置的一刀切在 `particle_num` 上，而不是逐粒子删除。
+- **Taichi 的坑**：不要为重置去"删粒子数组"——Taichi 没有 remove API；重置的一次性动作是按 pid 把墙行压紧（改 `particle_num` 只是结果），而不是逐粒子删除。行号每帧被 `counting_sort` 打乱，任何"截断尾部行段"的做法只在没跑过物理步时才碰巧正确。
 
 ### 3.6 GUI 状态机（单一真源）
 

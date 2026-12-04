@@ -149,7 +149,7 @@ class TestTaichiClearAll(unittest.TestCase):
         self.assertEqual(ms.current_particle_num, 0)
         self.assertEqual(ms.static_particle_count, 0)
         self.assertEqual(int(ms.ps.fluid_particle_num), 0)
-        # 墙必须一根没少：清空是"切掉尾巴"，不是把引擎拆了
+        # 墙必须一根没少：清空只删用户行，不是把引擎拆了
         self.assertEqual(int(ms.ps.particle_num[None]), self.n_boundary)
         self.assertEqual(ms._static_count, 0)
         self.assertEqual(len(ms._static_row_by_pid), 0)
@@ -176,6 +176,56 @@ class TestTaichiClearAll(unittest.TestCase):
                          "旧的静止固体掩码残留，把新流体粒子当成固相导出了")
         self.assertEqual(ms.particle_types[:3].tolist(), [3, 3, 3],
                          "复用同一批行号后，按 id 存流体类型这条通道失效")
+
+    def _wall_positions(self):
+        """墙粒子的位置，按 **pid** 排好序返回（行序每帧被 sort 打乱）。
+
+        pid < `_n_boundary` 就是墙：墙是初始化时的第 0 段，pid = 当时的行号，
+        之后 pid 跟着粒子搬、永不改变。所以按 pid 索引就能跨任意 sort 对齐。
+        """
+        ms = type(self).ms
+        n = int(ms.ps.particle_num[None])
+        pids = ms.ps.pid.to_numpy()[:n].astype(np.int64)
+        pos = ms.ps.x.to_numpy()[:n]
+        wall = pids < ms._n_boundary
+        return pos[wall][np.argsort(pids[wall])]
+
+    def test_clear_after_stepping_keeps_only_the_wall(self):
+        """跑过物理步再清空 —— 旧版"把 particle_num 切回 _n_boundary"漏的那条。
+
+        `solver.step()` 开头就调 `ps.initialize_particle_system()` → counting_sort
+        按网格格重排**全部**行，一两帧之后用户粒子的行号已经散进墙段里。截断
+        行段砍掉的是随机 13 行（多半是墙），留下的还是那 13 个用户粒子：
+        实测投 8+5 跑两步后截断，sync 出来仍是 8 个流体 + 5 个静止固体。
+        未跑物理步时截断"碰巧"正确，所以旧用例（投放后立刻清空）是绿的。
+        """
+        ms = type(self).ms
+        fluid_ids, solid_ids = self._place_lots()
+        wall_before = self._wall_positions()
+
+        ms.step_simulation()
+        ms.step_simulation()
+
+        # 前置条件：物理确实跑了、行序确实乱过，否则这条退化成上一条用例
+        self.assertEqual(ms.current_particle_num, 8)
+        self.assertEqual(ms.static_particle_count, 5)
+        n_now = int(ms.ps.particle_num[None])
+        pids_now = ms.ps.pid.to_numpy()[:n_now].astype(np.int64)
+        self.assertFalse(np.array_equal(pids_now, np.arange(n_now)),
+                         "跑过两步却仍是行序=pid 序，说明物理步没生效，这条用例失去意义")
+
+        removed = ms.clear_all()
+
+        self.assertEqual(removed, 13)
+        self.assertEqual(ms.current_particle_num, 0)
+        self.assertEqual(ms.static_particle_count, 0)
+        self.assertEqual(int(ms.ps.fluid_particle_num), 0)
+        self.assertEqual(int(ms.ps.particle_num[None]), self.n_boundary)
+        # 墙一段不少、一处不挪：清空只删用户行，剩下的行必须正好是墙
+        self.assertEqual(len(self._wall_positions()), self.n_boundary)
+        self.assertTrue(np.array_equal(self._wall_positions(), wall_before),
+                        "清空搬动了墙粒子（或把用户粒子当成了墙）")
+        self.assertEqual(ms.capacity(), self.capacity_before_clear)
 
     def test_clear_twice_is_safe(self):
         ms = type(self).ms

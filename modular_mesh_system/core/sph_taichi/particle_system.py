@@ -393,6 +393,66 @@ class ParticleSystem:
                 self.density_adv[I] = self.density_adv_buffer[I]
     
 
+    @ti.kernel
+    def compact_particles(self, src_of_dst: ti.types.ndarray(dtype=ti.i32, ndim=1)):
+        """按 src_of_dst 把要保留的行压紧到 [0, n)，并把 particle_num 改成 n。
+
+        保留哪些行由主机按 **pid** 决定：行号每帧被 counting_sort 打乱，
+        pid 不会（见 self.pid 注释）。所以"删掉所有用户粒子"不能靠截断行段，
+        必须按 pid 挑出墙行再压紧 —— 否则截掉的是随机 27 行（多半是墙），
+        留下的还是那 27 个用户粒子。
+
+        两阶段（先搬进 sort 用的 *_buffer，再搬回字段）和 counting_sort 一样：
+        目标行可能同时是还没读到的源行，直接在字段里原地搬会读到脏数据。
+        网格计数（grid_particles_num / grid_ids）不在这里修：下一次
+        initialize_particle_system 会从头重建。
+        """
+        n = src_of_dst.shape[0]
+        for i in range(n):
+            src = src_of_dst[i]
+            self.grid_ids_buffer[i] = self.grid_ids[src]
+            self.pid_buffer[i] = self.pid[src]
+            self.object_id_buffer[i] = self.object_id[src]
+            self.x_0_buffer[i] = self.x_0[src]
+            self.x_buffer[i] = self.x[src]
+            self.v_buffer[i] = self.v[src]
+            self.acceleration_buffer[i] = self.acceleration[src]
+            self.m_V_buffer[i] = self.m_V[src]
+            self.m_buffer[i] = self.m[src]
+            self.density_buffer[i] = self.density[src]
+            self.pressure_buffer[i] = self.pressure[src]
+            self.material_buffer[i] = self.material[src]
+            self.color_buffer[i] = self.color[src]
+            self.is_dynamic_buffer[i] = self.is_dynamic[src]
+            self.temperature_buffer[i] = self.temperature[src]
+
+            if ti.static(self.simulation_method == 4):
+                self.dfsph_factor_buffer[i] = self.dfsph_factor[src]
+                self.density_adv_buffer[i] = self.density_adv[src]
+
+        for i in range(n):
+            self.grid_ids[i] = self.grid_ids_buffer[i]
+            self.pid[i] = self.pid_buffer[i]
+            self.object_id[i] = self.object_id_buffer[i]
+            self.x_0[i] = self.x_0_buffer[i]
+            self.x[i] = self.x_buffer[i]
+            self.v[i] = self.v_buffer[i]
+            self.acceleration[i] = self.acceleration_buffer[i]
+            self.m_V[i] = self.m_V_buffer[i]
+            self.m[i] = self.m_buffer[i]
+            self.density[i] = self.density_buffer[i]
+            self.pressure[i] = self.pressure_buffer[i]
+            self.material[i] = self.material_buffer[i]
+            self.color[i] = self.color_buffer[i]
+            self.is_dynamic[i] = self.is_dynamic_buffer[i]
+            self.temperature[i] = self.temperature_buffer[i]
+
+            if ti.static(self.simulation_method == 4):
+                self.dfsph_factor[i] = self.dfsph_factor_buffer[i]
+                self.density_adv[i] = self.density_adv_buffer[i]
+
+        self.particle_num[None] = n
+
     def initialize_particle_system(self):
         self.update_grid_id()
         if self._native_prefix:

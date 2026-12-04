@@ -347,6 +347,23 @@ class SimulationWorker(QObject):
                                    np.ndarray)  # 固体位置/半径/火焰色/在烧掩码
     gas_bubbles_updated = Signal(np.ndarray, np.ndarray)  # 气泡位置与半径
     status_message = Signal(str)  # worker 线程 -> 主线程状态栏（跨线程只能走信号）
+    # 重置完成 ack。主线程只有在收到它之后才允许把界面归零：重置前已经排队的
+    # particles_updated/simulation_updated 会按 FIFO 先于本信号投递，提前归零
+    # 会被那些旧帧再刷回上一个数字。
+    reset_completed = Signal(bool, str)
+
+    # 设备/演示设置的 worker 镜像字段名（重置时整批恢复默认）。
+    # `liquid_molarity` 不在其中：它的默认是"字典里没这一号"（= 用
+    # phreeqc_config 里该液体的默认浓度），回填数字不等于恢复默认。
+    SETTING_FIELDS = (
+        "speed_factor", "physics_substeps", "kinetics_time_scale",
+        "chem_step_ratio", "chem_dt", "chem_real_time",
+        "solid_grain_radius_m", "heater_power_w", "heater_region_fraction",
+        "heater_enabled", "vessel_mode", "vessel_preset",
+        "combustion_enabled", "ignition_threshold_c", "fire_enabled",
+        "fire_spread_mm_s", "fire_reach_mm", "fire_spark_mm",
+        "field_kind", "field_amount", "particle_field", "particle_log_scale",
+    )
     
     def __init__(self):
         super().__init__()
@@ -429,6 +446,34 @@ class SimulationWorker(QObject):
         # 必须在 worker 线程里创建（见 _start_initialization_timer）。
         self.pending_initialization = True
         self.initialization_timer = None
+
+        # 用户裁决 3：重置 = 连设备设置一起恢复默认。这些默认值的真源就是
+        # __init__ 上面那几行赋值（一部分取自 CHEM_STEP_RATIO / fire.DEFAULT_* 等
+        # 常量），所以在赋值完成时抓一份快照复用，而不是在重置代码里再抄一遍
+        # 字面量——加新设置时只有一处要改，抄写的那份会悄悄过期。
+        # 这份只是兜底：真正的开机基线由 `capture_default_settings()` 在界面补发
+        # 之后重抓（见下面的说明）。
+        self._default_settings = {
+            name: getattr(self, name) for name in self.SETTING_FIELDS
+        }
+
+    @Slot()
+    def capture_default_settings(self) -> None:
+        """把"开机时的实际配置"记成重置基线（界面补发完那一队之后排队执行）。
+
+        `__init__` 里的快照只是 worker 自己的字面量默认值，而程序真正的开机配置
+        是"worker 默认 + 界面补发"：子步数界面推 4（worker 写死 3）、加热功率界面
+        推 300 W（worker 写死 0 W）。按 `__init__` 那份恢复会让重置悄悄改掉仿真
+        速度，所以主窗口在补发队列末尾排这一发：queued 信号 FIFO，此刻读到的
+        就是补发之后的值，重置才能真的"回到刚启动"。
+        """
+        self._default_settings = {
+            name: getattr(self, name) for name in self.SETTING_FIELDS
+        }
+        logger.info("重置基线已记录：%s",
+                    {k: self._default_settings[k] for k in
+                     ("physics_substeps", "heater_power_w", "vessel_mode",
+                      "chem_step_ratio")})
 
     @Slot()
     def _start_initialization_timer(self):
@@ -1090,6 +1135,89 @@ class SimulationWorker(QObject):
         self._bubbles.clear()
         self._emit_static_solids()
         self._emit_bubbles()
+
+    def _restore_default_settings(self) -> None:
+        """worker 侧的设备/演示设置回到启动时的默认值，并下发给耦合系统。
+
+        配置的单一真源在界面控件里，界面会在收到重置 ack 后把控件也恢复默认并
+        重新下发（用户裁决 3）；这里同步 worker 镜像，是为了让"重置完成"那一刻
+        模型侧已经是默认配置，不依赖界面随后那一推。
+        """
+        for name, value in self._default_settings.items():
+            setattr(self, name, value)
+        self.liquid_molarity = {}
+        self._apply_chem_settings()
+
+    @Slot()
+    def reset_all(self) -> None:
+        """重置场景：销毁全部粒子与化学/热学/火头状态，回到"刚初始化、未投放"。
+
+        必须在 worker 线程执行（由主窗口的 queued 信号驱动）：物理步、化学步和
+        投放请求都排在这同一条事件队列上，所以清空期间不会有人在读这些状态。
+
+        三条硬性顺序：
+          1. 先停表，否则清到一半下一个 tick 就进来；
+          2. 先清物理再清化学 —— `CoupledSimulation.reset_state()` 的前置条件
+             就是"引擎里已经 0 个粒子"；
+          3. 先补发空数据、最后才发 `reset_completed` —— queued 信号按发射顺序
+             投递，主线程因此一定先收到空帧、再收到 ack，UI 不会被旧帧刷回去。
+
+        `coupled_sim` 还没就绪时照样可以重置：投放粒子本来就要求化学先行
+        （决策 D4），此时引擎里必然还是空的，只是没有化学状态要清。
+        """
+        try:
+            self.stop_simulation()
+
+            mesh_system = getattr(self.main_window, "mesh_system", None)
+            if mesh_system is None:
+                raise RuntimeError("物理后端尚未就绪，无法清空粒子")
+            removed = int(mesh_system.clear_all())
+
+            chemistry_note = ""
+            if self.coupled_sim is None:
+                chemistry_note = "（化学系统尚未就绪，没有化学状态可清）"
+            else:
+                self.coupled_sim.reset_state()
+            self._restore_default_settings()
+
+            self._solid_batches.clear()
+            self._bubbles.clear()
+            self._pending_bubble_clusters.clear()
+            self._bubble_serial = 0
+            self._failure_reported = False
+            for key in self.ph_accounting:
+                self.ph_accounting[key] = 0
+
+            # 补发空数据属于"刷新显示"，不是"重置是否成功"。物理与化学此刻
+            # 已经清干净了，任何一发补发抛错都不能把 ack 翻成 False —— 那会让
+            # 界面保留一个其实已经空掉的杯子，用户重试还是"失败"。
+            # 顺序仍然重要：这几发排在 reset_completed 之前，主线程按 FIFO 一定
+            # 先收到空帧、再收到 ack。
+            try:
+                self.particles_updated.emit(np.zeros((0, 3), dtype=np.float32))
+                self._emit_static_solids()
+                self._emit_bubbles()
+                self._emit_particle_flame()
+                self._emit_distribution_data()
+                self._emit_inventory()
+            except Exception as exc:
+                note = "（部分显示刷新失败：%s: %s）" % (type(exc).__name__, exc)
+                logger.warning("reset_all 清场成功但补发空数据失败: %s", note)
+                logger.warning(traceback.format_exc())
+                chemistry_note += note
+
+            message = "已重置：%d 个粒子与全部化学/热学状态已清空%s" % (
+                removed, chemistry_note)
+            logger.info("reset_all: %s", message)
+            self.reset_completed.emit(True, message)
+        except Exception as exc:
+            # 决策 D4：重置半途失败不能装作成功。ack 带 False，界面保留现场
+            # 让用户重试，而不是显示一个"看起来干净"的 0。
+            reason = "重置失败：%s: %s" % (type(exc).__name__, exc)
+            logger.error("reset_all 失败: %s", reason)
+            logger.error(traceback.format_exc())
+            self.reset_completed.emit(False, reason)
+            self.error_occurred.emit(reason)
 
     @Slot(object, int, int)
     def add_particles_request(self, position, fluid_type: int, count: int):
@@ -2455,6 +2583,9 @@ class CoupledSimulationMainWindow(QMainWindow):
     worker_start_requested = Signal()
     worker_pause_requested = Signal()
     worker_stop_requested = Signal()
+    worker_reset_requested = Signal()  # 重置场景：worker 清场后回 reset_completed ack
+    # 让 worker 把"补发之后的配置"记成重置基线（见 capture_default_settings）
+    worker_settings_baseline_requested = Signal()
     worker_speed_requested = Signal(float)
     worker_substeps_requested = Signal(int)
     worker_kinetics_scale_requested = Signal(float)
@@ -2480,6 +2611,25 @@ class CoupledSimulationMainWindow(QMainWindow):
     CONC_DECIMALS = 8
     # 固体晶粒半径（毫米）：0 = 按投放的静止颗粒数自动取
     GRAIN_RADIUS_MAX_MM = 50.0
+    # 重置 ack 的等待上限。worker 一帧最长是"3 子步物理 + 一次化学 RunCells"，
+    # 10k 粒子实测约 160 ms，8 s 已是几百倍余量；超只可能是 worker 卡住了，
+    # 那时界面保持原样，不能显示一个"看起来干净"的 0。
+    RESET_ACK_TIMEOUT_MS = 8000
+    # 重置时要回到"刚开机"值的控件（裁决 3：设备/器具设置一并恢复默认）。
+    # 默认值不在这里写死：开机时从控件本身抄一份（_capture_control_settings）。
+    # 以前界面写 300 W、worker 写 0 W，两套硬编码默认值各说各话。
+    # 液体浓度不在表内（默认是"浓度表里缺席"，见 _restore_device_controls）；
+    # 分布指标也不在（它跟着当前场景，见 _apply_scenario_field）；
+    # 物质库的"下次投放多少克/摩尔"是投放量，不是器具配置，同样不动。
+    DEFAULT_RESTORED_CONTROLS = (
+        "speed_slider", "particle_field_combo", "particle_scale_combo",
+        "heater_check", "heater_power_spin", "heater_region_combo",
+        "vessel_closed_check", "vessel_preset_combo",
+        "combustion_check", "ignition_auto_check", "ignition_threshold_spin",
+        "fire_check", "fire_spread_spin", "fire_reach_spin", "fire_spark_spin",
+        "chem_step_ratio", "chem_dt_spinbox", "chem_real_time_check",
+        "kinetics_scale_spinbox", "grain_radius_spin",
+    )
 
     def __init__(self):
         super().__init__()
@@ -2551,6 +2701,14 @@ class CoupledSimulationMainWindow(QMainWindow):
         self.chem_initialized = False
         
         self.init_ui()
+        # 设备/参数控件的"刚开机"值快照，重置时恢复到这里（裁决 3）。
+        # 必须在 setup_simulation_thread() 之前取：此刻还没有任何用户输入，
+        # 也没有任何 worker 反馈能改到这些控件。
+        self._default_control_values = self._capture_control_settings()
+        # 重置 ack 看门狗（reset_simulation 起表，on_reset_completed 停表）
+        self._reset_watchdog = QTimer(self)
+        self._reset_watchdog.setSingleShot(True)
+        self._reset_watchdog.timeout.connect(self._on_reset_timeout)
         # 【顺序修复】化学系统必须先于仿真线程就绪。
         # setup_simulation_thread() 会立刻启动 worker 线程，worker 的初始化
         # 定时器 100ms 后就会读 self.rm 去构造 CoupledSimulation。
@@ -4567,6 +4725,10 @@ class CoupledSimulationMainWindow(QMainWindow):
         self.simulation_worker.gas_bubbles_updated.connect(
             self.on_gas_bubbles_updated, Qt.QueuedConnection)
         self.simulation_worker.status_message.connect(self.on_worker_status)
+        # 重置的 ack。GUI 侧只有在收到它之后才归零界面（见 on_reset_completed），
+        # 所以这里必须用队列连接，不能 Blocking：阻塞会把主线程卡在 worker 的
+        # 清空过程中，而 8 s 看门狗正是用来兜住"ack 永远没回来"的情况。
+        self.simulation_worker.reset_completed.connect(self.on_reset_completed)
 
         # 控制类调用全部排队到 worker 线程（显式 QueuedConnection，不依赖默认推断）。
         self.worker_start_requested.connect(
@@ -4608,6 +4770,8 @@ class CoupledSimulationMainWindow(QMainWindow):
             self.simulation_worker.set_particle_field, Qt.QueuedConnection)
         self.worker_particle_scale_requested.connect(
             self.simulation_worker.set_particle_log_scale, Qt.QueuedConnection)
+        self.worker_reset_requested.connect(
+            self.simulation_worker.reset_all, Qt.QueuedConnection)
         # 把主窗口当前物理子步数补发给 worker。
         self.worker_substeps_requested.emit(self._physics_substeps)
         # 动力学倍率同样补发：化学标签页在 worker 存在之前就已构建。
@@ -4635,6 +4799,11 @@ class CoupledSimulationMainWindow(QMainWindow):
         # init_ui 阶段 worker 还不存在，场景里选的分布图指标没发出去；这里补发。
         if self.current_scenario is not None:
             self.worker_field_kind_requested.emit(self.current_scenario.field_kind)
+        # 补发全部排在 worker 的事件队列里，这一发排在它们后面，所以 worker 记下
+        # 的重置基线 = 界面补发之后的配置，而不是 worker 自己的字面量默认值。
+        self.worker_settings_baseline_requested.connect(
+            self.simulation_worker.capture_default_settings, Qt.QueuedConnection)
+        self.worker_settings_baseline_requested.emit()
         # cleanup 停的是 worker 线程的定时器，必须在 worker 线程里执行完再退线程。
         self.worker_cleanup_requested.connect(
             self.simulation_worker.cleanup, Qt.BlockingQueuedConnection)
@@ -4723,18 +4892,27 @@ class CoupledSimulationMainWindow(QMainWindow):
                      and s.is_placeable), None)
                 if default_substance is not None:
                     self._select_substance_by_key(default_substance.key)
-            self.field_amount = False
-            if hasattr(self, "field_combo"):
-                for combo, value in ((self.field_combo, selected_scenario.field_kind),
-                                     (self.field_mode_combo, False)):
-                    blocker = QSignalBlocker(combo)
-                    index = combo.findData(value)
-                    combo.setCurrentIndex(index if index >= 0 else 0)
-                    del blocker
-            self._update_field_label(selected_scenario.field_kind)
-            if self.simulation_worker is not None:
-                self.worker_field_amount_requested.emit(False)
-                self.worker_field_kind_requested.emit(selected_scenario.field_kind)
+            self._apply_scenario_field(selected_scenario)
+
+    def _apply_scenario_field(self, scenario) -> None:
+        """把空间分布图切到该场景的默认指标并下发（场景切换与重置后都用）。
+
+        重置不清场景，所以重置之后指标要回到"这个场景本来该画什么"，
+        而不是开机默认的自动溶质。`scenario=None`（还没选场景）退回自动溶质。
+        """
+        kind = "solute" if scenario is None else scenario.field_kind
+        self.field_amount = False
+        if hasattr(self, "field_combo"):
+            for combo, value in ((self.field_combo, kind),
+                                 (self.field_mode_combo, False)):
+                blocker = QSignalBlocker(combo)
+                index = combo.findData(value)
+                combo.setCurrentIndex(index if index >= 0 else 0)
+                del blocker
+        self._update_field_label(kind)
+        if self.simulation_worker is not None:
+            self.worker_field_amount_requested.emit(False)
+            self.worker_field_kind_requested.emit(kind)
 
     def _update_field_label(self, kind: str, amount: bool = False):
         name = self._field_display_name(kind)
@@ -4847,10 +5025,87 @@ class CoupledSimulationMainWindow(QMainWindow):
         self.status_bar.showMessage(message)
     
     def reset_simulation(self):
-        """重置仿真"""
-        self.stop_simulation()
-        
-        # 重置显示数据
+        """重置场景：只发请求，界面等 worker 的 ack（设计文档 §3.3）。
+
+        UI 数字此刻一个都不动。worker 清场之前可能已经排了几个
+        `particles_updated`/`simulation_updated`，同线程→同接收者的 queued 信号按
+        发射顺序投递，它们必然先于 `reset_completed` 到达；现在就归零的话，
+        旧帧会把标签、分布图和渲染又刷回上一个数字。
+        """
+        if self.simulation_worker is None:
+            self.status_bar.showMessage("仿真线程尚未就绪，无法重置")
+            return
+        # "停止"按钮可点 == 正在跑或暂停中。这时重置会连"已经反应一半"的
+        # 化学状态一起丢掉，属于不可撤销动作，先确认。
+        running = self.stop_btn.isEnabled()
+        if running and not self._confirm_reset_while_running():
+            return
+
+        for btn in (self.start_btn, self.pause_btn, self.reset_btn, self.stop_btn):
+            btn.setEnabled(False)
+        self.status_bar.showMessage("正在重置：清空粒子与化学/热学状态…")
+        self._reset_watchdog.start(self.RESET_ACK_TIMEOUT_MS)
+        self.worker_reset_requested.emit()
+
+    def _confirm_reset_while_running(self) -> bool:
+        """运行/暂停中重置前求确认。
+
+        offscreen（无头测试与 CI）没有可以应答的人，弹窗会把测试挂死，
+        所以这种平台下直接继续。
+        """
+        app = QApplication.instance()
+        if app is not None and app.platformName() == "offscreen":
+            return True
+        answer = QMessageBox.question(
+            self, "重置场景",
+            "重置会销毁当前全部粒子、固/气库存与化学/热学状态，"
+            "并把设备设置和相机恢复到默认值。\n已反应的物质不会保留。确认重置？",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        return answer == QMessageBox.Yes
+
+    @Slot(bool, str)
+    def on_reset_completed(self, ok: bool, message: str):
+        """worker 清空完成的 ack —— 只有到这一刻才允许改界面。
+
+        `ok=False` 时保留现场：物理后端或化学层清到一半失败绝不能显示成
+        "0 个粒子"，那是假干净的数字（决策 D4）。失败详情已经由
+        `error_occurred` 弹过框，这里只补状态栏。
+        """
+        self._reset_watchdog.stop()
+        if not ok:
+            logger.error("重置未完成: %s", message)
+            self._show_scene_stopped_buttons()
+            self.status_bar.showMessage(message)
+            return
+
+        self._clear_simulation_display()
+        self._restore_device_controls()
+        self.reset_camera_view()  # 裁决 4：重置连同视角一起回默认
+        # 幂等兜底：worker 已经发过空帧，这里再直接清一次渲染状态，
+        # 保证 colored_particle_count 也归零（下一批粒子才会重新上色）。
+        if getattr(self, 'opengl_renderer', None) is not None:
+            self.opengl_renderer.reset_particles()
+        self._show_scene_stopped_buttons()
+        self.status_bar.showMessage(message)
+
+    def _on_reset_timeout(self):
+        """8 s 没等到 ack：worker 大概率卡在一帧里，界面保持原样让用户重试。"""
+        logger.warning("重置 ack 在 %d ms 内没有回来", self.RESET_ACK_TIMEOUT_MS)
+        self._show_scene_stopped_buttons()
+        self.status_bar.showMessage(
+            "重置超时：worker 未在 %d s 内应答，请稍后重试"
+            % (self.RESET_ACK_TIMEOUT_MS // 1000))
+
+    def _show_scene_stopped_buttons(self):
+        """重置结束（成功、失败或超时）后的按钮态：可开始，不可暂停/停止。"""
+        self.start_btn.setEnabled(True)
+        self.pause_btn.setEnabled(False)
+        self.pause_btn.setText("暂停")
+        self.stop_btn.setEnabled(False)
+        self.reset_btn.setEnabled(True)
+
+    def _clear_simulation_display(self):
+        """把"现场读数"全部归零：标签、分布图、库存表与它们的缓存。"""
         self.frame_label.setText("0")
         self.particle_label.setText("0")
         self.chem_step_label.setText("否")
@@ -4872,23 +5127,74 @@ class CoupledSimulationMainWindow(QMainWindow):
             "volatilized_mol": 0.0,
             "sublimed_mol": 0.0,
         }
-        if hasattr(self, "phase_transition_label"):
-            self.phase_transition_label.setText("无")
-        if hasattr(self, "observation_label"):
-            self.observation_label.setText("无")
+        self.phase_transition_label.setText("无")
+        self.observation_label.setText("无")
         self.pressure_label.setStyleSheet("")
         self.vessel_state_label.setStyleSheet("")
-        
+
         # 清除浓度可视化
         self.concentration_viz.clear()
+        # 三个缓存都必须一起清：只清界面的话，下一次"重画整帧"（着色、图例、
+        # 库存）会拿上一场的旧数据当本场的。
+        self.last_ph_data = None
         self.last_particle_field = None
         self._flame_rgb = np.zeros((0, 3), dtype=np.float64)
         self._flame_mask = np.zeros(0, dtype=bool)
         self.inventory_table.setRowCount(0)
         self.inventory_summary.setText("等待仿真数据...")
         self._update_particle_color_legend()
-        
-        self.status_bar.showMessage("仿真已重置")
+
+    def _capture_control_settings(self) -> Dict[str, object]:
+        """抄一份设备/参数控件的当前值，作为"重置后回到这里"的锚点。
+
+        只可能在 `init_ui()` 之后、任何用户输入之前调用一次。
+        `getattr(..., None)`：物质库那批控件只在有 3D 后端时才建
+        （`grain_radius_spin` 在 `create_substance_dock` 里），缺了就跳过。
+        """
+        snapshot = {}
+        for name in self.DEFAULT_RESTORED_CONTROLS:
+            widget = getattr(self, name, None)
+            if widget is None:
+                continue
+            if isinstance(widget, QCheckBox):
+                snapshot[name] = widget.isChecked()
+            elif isinstance(widget, QComboBox):
+                snapshot[name] = widget.currentData()
+            else:                    # QSpinBox / QDoubleSpinBox / QSlider
+                snapshot[name] = widget.value()
+        return snapshot
+
+    def _restore_device_controls(self) -> None:
+        """设备/器具控件回到开机快照（裁决 3），下发沿控件自己的信号走。
+
+        这里故意不设 QSignalBlocker：值真的变了就必然触发该控件的槽，槽会更新
+        界面镜像并把新值排队发给 worker——"恢复默认"和"用户亲手拧回去"走的正是
+        同一条路，不必在这儿重复一遍下发逻辑。没被碰过的控件值不变、不发信号，
+        而 worker 在 `reset_all()` 里已经把这些镜像恢复成默认了，两边自然对齐。
+        """
+        for name, value in self._default_control_values.items():
+            widget = getattr(self, name, None)
+            if widget is None:
+                continue
+            if isinstance(widget, QCheckBox):
+                widget.setChecked(bool(value))
+            elif isinstance(widget, QComboBox):
+                index = widget.findData(value)
+                if index >= 0:
+                    widget.setCurrentIndex(index)
+            else:
+                widget.setValue(value)
+
+        # 液体浓度的默认是"浓度表里没有这一号"（= 用 phreeqc_config 实测过的
+        # 默认成分），清空字典才是恢复默认，回填一个数字不是。worker 侧同一件
+        # 事在 `_restore_default_settings()` 里做了，无需下发。
+        self._liquid_molarity = {}
+        if self._conc_fluid is not None:
+            # _sync_conc_controls 自带 blocker 且按"表里缺席"取默认值，
+            # 所以它只会把显示恢复到该液体的默认浓度，不会反过来固化一条记录。
+            self._sync_conc_controls(self._conc_fluid)
+        # 分布指标跟着当前场景回位（重置不清场景）
+        self._apply_scenario_field(self.current_scenario)
 
     def reset_camera_view(self):
         """重置摄像机视图到默认位置"""

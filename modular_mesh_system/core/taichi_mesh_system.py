@@ -523,22 +523,42 @@ class TaichiMeshSystem:
     def clear_all(self) -> int:
         """清掉全部用户粒子（流体 + 静止固体），返回被清掉的粒子数。
 
-        容器墙原样保留：用户粒子全部排在墙粒子行之后（add_particles 从
-        `particle_num` 尾部追加，墙是初始化时生成的第 0 段），所以把
-        `particle_num` 切回 `_n_boundary` 就是一刀清空，不会碰到墙。
+        容器墙原样保留，靠 **pid** 认墙：墙是初始化时生成的第 0 段
+        （pid = 当时的行号 = 0.._n_boundary-1），此后 pid 跟着粒子穿过每一帧
+        counting_sort，永不改变。所以判据是 `pid < _n_boundary`。
+
+        【为什么不能把 particle_num 切回 _n_boundary 一刀砍】
+        `add_particles` 确实把新用户粒子追加在墙段之后，但 solver.step() 开头
+        就调 `ps.initialize_particle_system()` → counting_sort 按网格格重排**全部**
+        行，一帧之后用户粒子的行号已经散进墙段里。实测（投 27 个、跑 5 步）：
+        把 particle_num 从 15003 切到 14976 后 sync 出来仍是 27 个流体 ——
+        砍掉的是 27 行随机（多半是墙）行，留下的正是那 27 个用户粒子。
+        未跑过物理步时截断"碰巧"正确，这也是旧版只测"投放后立刻清空"能过的原因。
+        现在改成按 pid 挑出墙行、压紧到 [0, _n_boundary)。
 
         【为什么不能只把 fluid_particle_num 置 0】
         `sync_particle_data` 是按 `material == material_fluid` 过滤导出的
         （见本类 sync 的"渲染契约"注释），流体行还留在数组里就仍会被导出、
         仍会被渲染，界面上会看到"计数是 0 但水里还有东西"。
 
-        pid 掩码必须一起清：清空后这些行号会被下一批 add_particles 复用，
+        pid 掩码必须一起清：清空后这些 pid 会被下一批 add_particles 复用，
         残留的掩码会把新流体粒子画成静止固体、并让它逃过流体压力求解。
         """
         self._bind_ctx()
         removed = int(self.ps.fluid_particle_num) + int(self._static_count)
 
-        self.ps.particle_num[None] = self._n_boundary
+        n_total = int(self.ps.particle_num[None])
+        pids = self.ps.pid.to_numpy()[:n_total].astype(np.int64)
+        keep = np.flatnonzero(pids < self._n_boundary)
+        if keep.size != self._n_boundary:
+            # 墙行数对不上说明身份契约（pid 是 [0, n_total) 的置换、墙段 pid
+            # 恒小于 _n_boundary）已经被破坏。决策 D4：直接炸，不猜哪几行是墙。
+            raise RuntimeError(
+                f"清空前无法辨认容器墙：pid < {self._n_boundary} 的行有 "
+                f"{keep.size} 个，应为 {self._n_boundary} 个。")
+        # 只保留墙段 → 回到"刚初始化、未投放"的引擎状态（含墙行的
+        # x/v/m_V/material 全部原样，落沙移动过的静止固体则随 pid>=边界而消失）
+        self.ps.compact_particles(keep.astype(np.int32))
         self.ps.fluid_particle_num = 0
         self._static_count = 0
         self._static_pid_mask[:] = False
