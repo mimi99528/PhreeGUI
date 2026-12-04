@@ -702,5 +702,30 @@ class TestResetUiAckOrdering(unittest.TestCase):
         self.assertFalse(win._reset_watchdog.isActive())
 
 
+class TestModuleSplitKeepsOneDefinition(unittest.TestCase):
+    """§8.5 拆分纪律：搬出去的东西只能有一份定义，主文件里不许留下副本。
+
+    拆分本身很容易"拆了一半"：新模块建好了，主文件里那份嵌套类还留着，
+    两边都能跑，改的却是没人用的那份。所以这里钉两件事——主窗口用的类
+    必须就是新模块里那个对象，以及主文件源码里不得再出现同名定义。
+    """
+
+    def test_gl_widget_lives_only_in_gui_opengl_widget(self):
+        import inspect
+        import coupled_chemistry_physics_gui as main_mod
+        from gui import opengl_widget
+        self.assertIs(main_mod.QOpenGLWrapper, opengl_widget.QOpenGLWrapper,
+                      "主文件用的和 gui/opengl_widget.py 里的不是同一个类："
+                      "多半是主文件里还留着一份副本，改一份等于没改")
+        src = inspect.getsource(main_mod)
+        self.assertNotIn("class QOpenGLWrapper", src,
+                         "主文件里又出现了 QOpenGLWrapper 的定义，"
+                         "gui/opengl_widget.py 那份就成了死代码")
+        # 类体（453 行）搬走后主文件从 5713 行降到 5249 行。把行数也钉住，
+        # 是为了让"再往主文件里塞回一大坨"变成一次可见的回归，而不是悄悄发生。
+        self.assertLess(len(src.splitlines()), 5400,
+                        "主文件行数又涨回拆分前的量级，先确认是不是复制而非引用")
+
+
 if __name__ == "__main__":
     unittest.main()

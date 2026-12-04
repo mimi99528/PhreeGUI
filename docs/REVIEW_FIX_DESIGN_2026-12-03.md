@@ -675,6 +675,14 @@ coupled_chemistry_physics_gui.py   # 入口薄壳：main() + re-export（兼容�
 4. **不要**为了拆分引入 mediator/event bus；现有信号就是总线。
 5. `main_window` 引用替换成注入后，加 `assert self.mesh_system is not None` 之类护栏，让漏改在构造期就炸，而不是运行到点击时才炸。
 
+P2（wrapper）落地实况（2026-12-04 已做）：
+
+- `QOpenGLWrapper` 当时**不是顶层类，而是嵌在 `create_right_panel()` 里的方法内嵌套类**（旧行 4193-4645，缩进 12 空格），§8.1 那张表把它写成"右侧面板里的 464 行"低估了形态。做法：整块反缩进 12 空格搬到 `gui/opengl_widget.py`，主文件在顶部那个 `try: ... MODULAR_MESH_AVAILABLE = True` 的保护块里 `from gui.opengl_widget import QOpenGLWrapper`——网格系统导不进来时仍旧走"3D渲染模块不可用"的占位面板，降级路径一字未动。
+- **纯移动是可证的**：把搬走的 453 行与新旧两处分别 parse 成 AST 比对，`ast.dump` 输出逐字节相同（各 90064 字符）。这不是"我看了一下没改"，是机器判等。
+- 类体内那段讲"三个 `_initialize_*_chemistry` 方法为何被删"的历史注释跟着类一起走了——它讲的是化学播种的来历，留在面板装配函数里只会变成孤儿注释。
+- 新增回归 `test_gui_worker_settings.py::TestModuleSplitKeepsOneDefinition`：钉"主文件用的类 `is` 新模块里那个对象"+"主文件源码里不得再出现 `class QOpenGLWrapper`"+"行数 < 5400"。三条都验过有牙（把类替换成另一个对象后确定性 FAILED）。
+- 结果：主文件 5713 → **5248 行**，`gui/opengl_widget.py` 502 行；全量 `pytest` 398 passed、整机验收 `test_reset_acceptance.py` ALL PASS、`scripts/verify.py` ALL PASS。**注意 §8.1 的行数表是按拆分前的 5325 行写的，已经过期**，P3/P4 开工前应重测行范围（见 §6 文档治理）。
+
 ### 8.6 工作量与收益
 
 | 阶段 | 人日 |
