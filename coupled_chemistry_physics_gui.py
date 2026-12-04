@@ -21,6 +21,7 @@ import json
 import logging
 import math
 import traceback
+from enum import Enum, auto
 from typing import Dict, List, Optional, Tuple
 from dataclasses import dataclass, field
 import numpy as np
@@ -2575,6 +2576,23 @@ class MolaritySpinBox(QDoubleSpinBox):
         return text if text else "0"
 
 
+class UiState(Enum):
+    """主窗口四个控制按钮的唯一状态源（设计文档 §3.6）。
+
+    以前"能不能点"散在 start/stop/toggle_pause/重置 里手工 `setEnabled`，加一个
+    状态就得同时改四五处，漏改一处就是"重置进行中还能点开始"这类 bug；主窗口的
+    `is_running`/`is_paused` 也只是没人读的影子副本。现在按钮态全部由
+    `CoupledSimulationMainWindow._apply_ui_state()` 从这一个枚举派生。
+    """
+
+    NOT_READY = auto()   # 化学/物理还在初始化：四个按钮都不给点
+    EMPTY = auto()       # 初始化完成、还没投放或刚重置完：只能开始
+    RUNNING = auto()
+    PAUSED = auto()
+    STOPPED = auto()     # 跑过又停下、进度还在：可继续跑，也可重置
+    RESETTING = auto()   # 等 worker 的清空 ack：全禁用，重复点会排第二次清空
+
+
 class CoupledSimulationMainWindow(QMainWindow):
     """化学-物理耦合仿真主窗口"""
 
@@ -2635,8 +2653,9 @@ class CoupledSimulationMainWindow(QMainWindow):
         super().__init__()
         self.simulation_worker = None
         self.simulation_thread = None
-        self.is_running = False
-        self.is_paused = False
+        # 按钮态的唯一真源；init_ui() 之前按钮还不存在，所以先记状态，
+        # 等四个按钮都建好后由 _apply_ui_state() 一次性铺开。
+        self.ui_state = UiState.NOT_READY
         
         # 预定义化学场景
         self.scenarios = self.create_scenarios()
@@ -3184,20 +3203,19 @@ class CoupledSimulationMainWindow(QMainWindow):
         
         self.start_btn = QPushButton("开始仿真")
         self.start_btn.clicked.connect(self.start_simulation)
-        # 仿真系统初始化完成（on_simulation_initialized(True)）后才允许开始，
-        # 避免在 rm / CoupledSimulation 尚未就绪时点击进入半初始化状态。
-        self.start_btn.setEnabled(False)
-        
+
         self.pause_btn = QPushButton("暂停")
         self.pause_btn.clicked.connect(self.toggle_pause)
-        self.pause_btn.setEnabled(False)
-        
+
         self.reset_btn = QPushButton("重置")
         self.reset_btn.clicked.connect(self.reset_simulation)
-        
+
         self.stop_btn = QPushButton("停止")
         self.stop_btn.clicked.connect(self.stop_simulation)
-        self.stop_btn.setEnabled(False)
+
+        # 此刻 ui_state 还是 NOT_READY：化学/物理仍在初始化，四个按钮全灭。
+        # 允许开始要等 on_simulation_initialized(True) 把状态切到 EMPTY。
+        self._apply_ui_state()
         
         button_layout.addWidget(self.start_btn)
         button_layout.addWidget(self.pause_btn)
@@ -4844,9 +4862,10 @@ class CoupledSimulationMainWindow(QMainWindow):
                 status_msg += " - 化学系统初始化失败，将使用默认模式"
             
             self.status_bar.showMessage(status_msg)
-            # 启用开始按钮
-            if hasattr(self, 'start_btn'):
-                self.start_btn.setEnabled(True)
+            # 初始化完成才有"可开始"的资格：NOT_READY → EMPTY，开始按钮点亮。
+            # 只在 NOT_READY 时切，避免把已经在跑/已重置的状态覆盖回空场。
+            if self.ui_state is UiState.NOT_READY:
+                self._set_ui_state(UiState.EMPTY)
         else:
             self.status_bar.showMessage("仿真系统初始化失败")
             QMessageBox.warning(self, "初始化错误", "仿真系统初始化失败，请检查依赖项")
@@ -4980,42 +4999,33 @@ class CoupledSimulationMainWindow(QMainWindow):
         流体初始化 + 定时器启动都交给 worker 线程（排队信号），
         主线程只改按钮状态。见 setup_simulation_thread 的连接说明。
         """
-        if not self.is_running:
-            self.is_running = True
-            self.is_paused = False
-
-            # 更新UI状态
-            self.start_btn.setEnabled(False)
-            self.pause_btn.setEnabled(True)
-            self.stop_btn.setEnabled(True)
-            self.reset_btn.setEnabled(False)
-
-            self.worker_start_requested.emit()
-            self.render_timer.start()
+        if self.ui_state not in (UiState.EMPTY, UiState.STOPPED):
+            return
+        self._set_ui_state(UiState.RUNNING)
+        self.worker_start_requested.emit()
+        self.render_timer.start()
 
     def toggle_pause(self):
         """暂停/继续仿真"""
-        if self.simulation_worker:
-            self.worker_pause_requested.emit()
-            self.is_paused = not self.is_paused
-            self.pause_btn.setText("继续" if self.is_paused else "暂停")
+        if self.simulation_worker is None:
+            return
+        if self.ui_state not in (UiState.RUNNING, UiState.PAUSED):
+            return
+        self.worker_pause_requested.emit()
+        self._set_ui_state(UiState.PAUSED if self.ui_state is UiState.RUNNING
+                           else UiState.RUNNING)
 
     def stop_simulation(self):
         """停止仿真"""
         if self.simulation_worker:
             self.worker_stop_requested.emit()
 
-        self.is_running = False
-        self.is_paused = False
         if getattr(self, 'render_timer', None) is not None:
             self.render_timer.stop()
 
-        # 更新UI状态
-        self.start_btn.setEnabled(True)
-        self.pause_btn.setEnabled(False)
-        self.stop_btn.setEnabled(False)
-        self.reset_btn.setEnabled(True)
-        self.pause_btn.setText("暂停")
+        # NOT_READY 不动：初始化都失败了，"开始"和"重置"仍不该给点
+        if self.ui_state is not UiState.NOT_READY:
+            self._set_ui_state(UiState.STOPPED)
 
         self.status_bar.showMessage("仿真已停止")
 
@@ -5035,14 +5045,13 @@ class CoupledSimulationMainWindow(QMainWindow):
         if self.simulation_worker is None:
             self.status_bar.showMessage("仿真线程尚未就绪，无法重置")
             return
-        # "停止"按钮可点 == 正在跑或暂停中。这时重置会连"已经反应一半"的
-        # 化学状态一起丢掉，属于不可撤销动作，先确认。
-        running = self.stop_btn.isEnabled()
-        if running and not self._confirm_reset_while_running():
-            return
+        # 正在跑或暂停中才需要确认：这时重置会连"已经反应一半"的化学状态
+        # 一起丢掉，属于不可撤销动作。
+        if self.ui_state in (UiState.RUNNING, UiState.PAUSED):
+            if not self._confirm_reset_while_running():
+                return
 
-        for btn in (self.start_btn, self.pause_btn, self.reset_btn, self.stop_btn):
-            btn.setEnabled(False)
+        self._set_ui_state(UiState.RESETTING)
         self.status_bar.showMessage("正在重置：清空粒子与化学/热学状态…")
         self._reset_watchdog.start(self.RESET_ACK_TIMEOUT_MS)
         self.worker_reset_requested.emit()
@@ -5074,7 +5083,8 @@ class CoupledSimulationMainWindow(QMainWindow):
         self._reset_watchdog.stop()
         if not ok:
             logger.error("重置未完成: %s", message)
-            self._show_scene_stopped_buttons()
+            # 现场还在（多半还在跑过一段），回到 STOPPED 让用户能再点一次重置
+            self._set_ui_state(UiState.STOPPED)
             self.status_bar.showMessage(message)
             return
 
@@ -5085,24 +5095,48 @@ class CoupledSimulationMainWindow(QMainWindow):
         # 保证 colored_particle_count 也归零（下一批粒子才会重新上色）。
         if getattr(self, 'opengl_renderer', None) is not None:
             self.opengl_renderer.reset_particles()
-        self._show_scene_stopped_buttons()
+        # 引擎与化学都确认空了才进 EMPTY：这时"重置"没有内容可清，按 §3.6 熄灭
+        self._set_ui_state(UiState.EMPTY)
         self.status_bar.showMessage(message)
 
     def _on_reset_timeout(self):
         """8 s 没等到 ack：worker 大概率卡在一帧里，界面保持原样让用户重试。"""
         logger.warning("重置 ack 在 %d ms 内没有回来", self.RESET_ACK_TIMEOUT_MS)
-        self._show_scene_stopped_buttons()
+        # 清空到底做没做不知道，所以不敢装 EMPTY；留在 STOPPED，
+        # "开始"能点、"重置"也能再点一次。
+        self._set_ui_state(UiState.STOPPED)
         self.status_bar.showMessage(
             "重置超时：worker 未在 %d s 内应答，请稍后重试"
             % (self.RESET_ACK_TIMEOUT_MS // 1000))
 
-    def _show_scene_stopped_buttons(self):
-        """重置结束（成功、失败或超时）后的按钮态：可开始，不可暂停/停止。"""
-        self.start_btn.setEnabled(True)
-        self.pause_btn.setEnabled(False)
-        self.pause_btn.setText("暂停")
-        self.stop_btn.setEnabled(False)
-        self.reset_btn.setEnabled(True)
+    def _set_ui_state(self, state: UiState) -> None:
+        """改状态并立刻把按钮态铺开。全窗口只有这一个入口。"""
+        self.ui_state = state
+        self._apply_ui_state()
+
+    def _apply_ui_state(self) -> None:
+        """四个控制按钮的可点性与暂停按钮文案，只在这一个函数里派生（§3.6）。
+
+        派生表（设计文档 §3.6）：
+
+        | 状态 | 开始 | 暂停/继续 | 停止 | 重置 |
+        |---|---|---|---|---|
+        | NOT_READY | ✗ | ✗ | ✗ | ✗ |
+        | EMPTY | ✅ | ✗ | ✗ | ✗（没有内容可重置） |
+        | RUNNING / PAUSED | ✗ | ✅（"暂停"/"继续"） | ✅ | ✅（先弹确认） |
+        | STOPPED | ✅（继续跑） | ✗ | ✗ | ✅ |
+        | RESETTING | ✗ | ✗ | ✗ | ✗（重复点会排第二次清空） |
+        """
+        if not hasattr(self, "start_btn"):   # init_ui 还没建按钮组
+            return
+        running = self.ui_state in (UiState.RUNNING, UiState.PAUSED)
+        self.start_btn.setEnabled(
+            self.ui_state in (UiState.EMPTY, UiState.STOPPED))
+        self.pause_btn.setEnabled(running)
+        self.pause_btn.setText("继续" if self.ui_state is UiState.PAUSED else "暂停")
+        self.stop_btn.setEnabled(running)
+        self.reset_btn.setEnabled(
+            self.ui_state in (UiState.RUNNING, UiState.PAUSED, UiState.STOPPED))
 
     def _clear_simulation_display(self):
         """把"现场读数"全部归零：标签、分布图、库存表与它们的缓存。"""

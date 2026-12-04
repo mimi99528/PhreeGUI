@@ -268,6 +268,16 @@ def truncate_particles(self, n_active: int) -> None: ...   # 为撤销准备（�
 - 运行中点重置 → `QMessageBox.question`："将清空当前所有粒子与化学状态，且不可撤销。继续？"
 - 重置成功后进 `EMPTY`；若启动初始化尚未完成，进 `EMPTY` 但开始按钮保持禁用，待 `on_simulation_initialized(True)` 再启用（现有逻辑 `:4660-4672` 保留）。
 
+落地实况（已实现）：
+
+- 状态枚举多一个 `NOT_READY`，专门表示"化学/物理还在初始化"，比"EMPTY 但开始按钮额外禁用"更直白：`NOT_READY / EMPTY / RUNNING / PAUSED / STOPPED / RESETTING`，全部由 `CoupledSimulationMainWindow._apply_ui_state()` 一处派生（`_set_ui_state()` 是唯一入口），`init_ui()` 建完四个按钮当场铺一次 `NOT_READY`（全灭）。
+- 主窗口的 `is_running`/`is_paused` 已删除——它们只被写、没人读（真正在用的是 worker 自己的同名副本）。
+- `stop_simulation()` 不会把 `NOT_READY` 抬成 `STOPPED`：初始化失败时"开始/重置"仍不该给点。
+- `on_simulation_initialized(True)` 只在 `NOT_READY` 时切 `EMPTY`，不会覆盖已经在跑/已重置的状态。
+- 重置失败或超时的 ack 落 `STOPPED`（现场还在、"重置"仍可再点一次重试），成功才落 `EMPTY`。
+- 运行中确认判据改用 `ui_state in (RUNNING, PAUSED)`，不再间接读 `stop_btn.isEnabled()`。
+- 回归：`test_gui_worker_settings.py::test_button_states_derive_from_ui_state_only`（六个状态 × 四个按钮的派生表）、`test_failed_init_does_not_light_up_start`。
+
 ### 3.7 验收（A3/A4/A5，修正评审的 A4）
 
 | 编号 | 断言 |

@@ -629,7 +629,50 @@ class TestResetUiAckOrdering(unittest.TestCase):
         self.assertEqual(win.speed_label.text(), "1.0x")
         self.assertTrue(win.start_btn.isEnabled())
         self.assertFalse(win.stop_btn.isEnabled())
+        # §3.6：EMPTY 没有内容可清，重置该熄灭；暂停同理
+        self.assertFalse(win.reset_btn.isEnabled(),
+                         "空场还让点重置，就是再排一次无意义的清空")
+        self.assertFalse(win.pause_btn.isEnabled())
+        self.assertEqual(win.pause_btn.text(), "暂停")
         self.assertIn("已重置", win.status_bar.currentMessage())
+
+    def test_button_states_derive_from_ui_state_only(self):
+        """四个按钮的可点性只有一张派生表（§3.6），逐状态钉住。
+
+        以前 start/stop/toggle_pause/重置 各自手工 setEnabled，加一个状态要改
+        四五处；这张表就是把那五处收进 `_apply_ui_state()` 之后的验收单。
+        """
+        win = self._make_window()
+        table = {
+            gui.UiState.NOT_READY: (False, False, False, False),
+            gui.UiState.EMPTY: (True, False, False, False),
+            gui.UiState.RUNNING: (False, True, True, True),
+            gui.UiState.PAUSED: (False, True, True, True),
+            gui.UiState.STOPPED: (True, False, False, True),
+            gui.UiState.RESETTING: (False, False, False, False),
+        }
+        for state, expect in table.items():
+            win._set_ui_state(state)
+            got = tuple(w.isEnabled() for w in (win.start_btn, win.pause_btn,
+                                                win.stop_btn, win.reset_btn))
+            self.assertEqual(got, expect, "%s 的（开始,暂停,停止,重置）" % state)
+        win._set_ui_state(gui.UiState.PAUSED)
+        self.assertEqual(win.pause_btn.text(), "继续")
+        win._set_ui_state(gui.UiState.RUNNING)
+        self.assertEqual(win.pause_btn.text(), "暂停")
+
+    def test_failed_init_does_not_light_up_start(self):
+        """NOT_READY 期间（含初始化失败）四个按钮都不给点。"""
+        win = self._make_window()
+        self.assertEqual(win.ui_state, gui.UiState.NOT_READY)
+        for btn in (win.start_btn, win.pause_btn, win.stop_btn, win.reset_btn):
+            self.assertFalse(btn.isEnabled())
+        win.stop_simulation()   # 报错路径也会调停表，不能把 NOT_READY 抬成 STOPPED
+        self.assertEqual(win.ui_state, gui.UiState.NOT_READY)
+        self.assertFalse(win.start_btn.isEnabled())
+        win.on_simulation_initialized(True)
+        self.assertEqual(win.ui_state, gui.UiState.EMPTY)
+        self.assertTrue(win.start_btn.isEnabled())
 
     def test_failure_ack_keeps_the_scene(self):
         win = self._make_window()

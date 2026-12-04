@@ -116,6 +116,10 @@ def run_flow():
                 CHEM_READY_S):
         raise RuntimeError("化学系统没就绪")
     sim = worker.coupled_sim
+    # 初始化完成的 ack 是 queued 信号，GUI 侧要等它投递完才有"可开始"的资格
+    if not pump(app, lambda: window.ui_state is gui.UiState.EMPTY, 20.0):
+        raise RuntimeError("初始化完成后界面没进 EMPTY（开始按钮不该点亮）：%s"
+                           % window.ui_state)
 
     # ---- 开机基线 ---------------------------------------------------------
     # worker 镜像此刻已经是"界面补发之后"的值（子步数 4、加热 300 W），
@@ -142,7 +146,10 @@ def run_flow():
 
     first = {}
     worker.simulation_updated.connect(lambda s: first.update(s or {}))
-    window.worker_start_requested.emit()
+    # 走真实用户路径（点"开始仿真"），顺带验一遍状态机 EMPTY → RUNNING
+    window.start_simulation()
+    assert window.ui_state is gui.UiState.RUNNING, \
+        "点开始之后状态应是 RUNNING，实际 %s" % window.ui_state
     if not pump(app, lambda: int(first.get("frame", 0)) >= 30, RUN_TO_FRAME_S):
         raise RuntimeError("30 帧没跑到，只到 %s" % first.get("frame"))
     print("跑起来 frame=%s n=%s 化学时间=%s"
@@ -204,6 +211,7 @@ def run_flow():
         "camera_distance": float(renderer.camera_distance),
         "camera_angle_x": float(renderer.camera_angle_x),
         "running": bool(worker.is_running),
+        "ui_state_name": window.ui_state.name,
         "start_enabled": bool(window.start_btn.isEnabled()),
         "stop_enabled": bool(window.stop_btn.isEnabled()),
         "reset_enabled": bool(window.reset_btn.isEnabled()),
@@ -221,7 +229,7 @@ def run_flow():
     window.opengl_widget.particles_requested.emit(anchor.astype(np.float32), 2, 8)
     placed = pump(app, lambda: int(mesh.current_particle_num) >= 8, 30.0)
     if placed:
-        window.worker_start_requested.emit()
+        window.start_simulation()
         pump(app, lambda: int(fresh.get("frame", 0)) >= 5, RUN_TO_FRAME_S)
         pump(app, lambda: window.particle_label.text()
              == str(int(mesh.current_particle_num)), 10.0)
@@ -261,8 +269,9 @@ def _itemized_verdict(data):
          and a["inventory_rows"] == 0 and a["last_ph_data_none"]),
         ("相机回默认", _same(a["camera_distance"], CONFIG.CAMERA_DISTANCE)
          and _same(a["camera_angle_x"], CONFIG.CAMERA_ANGLE_X)),
-        ("worker 已停表且按钮态正确", not a["running"] and a["start_enabled"]
-         and a["reset_enabled"] and not a["stop_enabled"]),
+        ("worker 已停表、状态 EMPTY、按钮态正确", not a["running"]
+         and a["ui_state_name"] == "EMPTY" and a["start_enabled"]
+         and not a["reset_enabled"] and not a["stop_enabled"]),
         ("液体浓度回到表里缺席", a["worker_liquid"] == {}
          and a["ui_liquid"] == {}),
         ("重置后再投放并步进", again["placed"] and again["frame"] >= 5),
@@ -365,7 +374,11 @@ class TestA3ResetWipesTheScene:
         assert _same(a["camera_angle_x"], CONFIG.CAMERA_ANGLE_X), (
             "相机俯仰没回默认：%s" % a["camera_angle_x"])
         assert a["running"] is False, "重置后 worker 还在跑表"
-        assert a["start_enabled"] and a["reset_enabled"]
+        assert a["ui_state_name"] == "EMPTY", \
+            "重置成功后状态该是 EMPTY，实际 %s" % a["ui_state_name"]
+        assert a["start_enabled"], "重置后该能重新开始"
+        # §3.6：EMPTY 没有内容可清，重置按钮该熄灭（不是 bug）
+        assert not a["reset_enabled"], "空场还让点重置，就是再排一次无意义的清空"
         assert not a["stop_enabled"]
 
     def test_liquid_concentration_returns_to_absence(self, data):
