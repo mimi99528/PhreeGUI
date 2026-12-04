@@ -25,9 +25,16 @@ if ROOT not in sys.path:
 
 
 def _run(argv, timeout):
-    """在项目根跑一条子命令，回显最后几行，返回 (返回码, 输出)。"""
+    """在项目根跑一条子命令，回显最后几行，返回 (返回码, 输出)。
+
+    `encoding="utf-8"` 必须显式写：子进程按 PYTHONIOENCODING=utf-8 吐字节，
+    而 `text=True` 不带 encoding 时父进程按系统区域编码（这台机器是 GBK）解码，
+    输出里只要出现一个中文，读线程就抛 UnicodeDecodeError、stdout 直接变成 None，
+    这一步于是"永远 FAIL"，判据失真（实测：403 passed 的那次也被判 FAIL）。
+    """
     proc = subprocess.run(argv, cwd=ROOT, env=dict(os.environ, PYTHONIOENCODING="utf-8"),
-                          capture_output=True, text=True, timeout=timeout)
+                          capture_output=True, text=True, timeout=timeout,
+                          encoding="utf-8", errors="replace")
     out = (proc.stdout or "") + (proc.stderr or "")
     tail = [ln for ln in out.splitlines() if ln.strip()][-8:]
     return proc.returncode, out, tail
