@@ -69,6 +69,42 @@ GAS_DISSOLVED_SPECIES: Dict[str, str] = {
 # 上升气泡的经验液侧传质系数（m/s）。偏保守，宁慢勿快。
 GAS_KL_M_S: float = 5.0e-5
 
+# ── 析出/成核 ──
+# 均相成核阈值：SI 超过它才在没有晶种的单元里生成新固相。
+# SI=0.5 对应 Ω≈3.2，避开"刚好饱和"的数值抖动；已有晶种的生长不设阈值
+# （SI>0 就会长），因为晶种表面没有成核势垒。
+NUCLEATION_SI_THRESHOLD: float = 0.5
+# 成核后的等效反应面积（m² / L 水）。真实均相成核会瞬间产生大量微晶，
+# 比表面积极大；这里用一个工程等效值，让过饱和在几十秒化学时间内可见。
+# 它不是机理性成核速率，UI/日志不得把它标成"精确"。
+NUCLEATION_AREA_M2_PER_L: float = 1.0
+
+# 溶解/析出速率的活化能温度修正（缺口修复）。dissolution_rate /
+# precipitation_rate 里的 kd、Cs、表面 k 默认都是 25 ℃ 常数；物质登记
+# arrhenius_ea_j_mol>0 后，速率按
+#     f(T) = exp(-Ea/R · (1/T - 1/298.15))
+# 相对 25 ℃ 缩放：f(25 ℃)=1，升温加快、降温减慢。Ea=0（默认）时 f≡1，
+# 与旧行为逐位相同，可逐物质渐进开启。calcite_pwp 的 k 已自带 k(TK) 温度
+# 项，其 Ea 应保持 0，避免与 PWP 温度项重复计算。
+R_GAS_J_MOL_K: float = 8.314462618
+
+
+def arrhenius_temperature_factor(
+    temperature_c: float,
+    activation_j_mol: float,
+    reference_c: float = 25.0,
+) -> float:
+    """相对 reference_c 的速率温度倍率；活化能为 0（或非法）时恒返回 1.0。"""
+    ea = float(activation_j_mol)
+    if not math.isfinite(ea) or ea == 0.0:
+        return 1.0
+    tk = float(temperature_c) + 273.15
+    tref = float(reference_c) + 273.15
+    if tk <= 0.0 or tref <= 0.0:
+        return 1.0
+    factor = math.exp(-ea / R_GAS_J_MOL_K * (1.0 / tk - 1.0 / tref))
+    return factor if math.isfinite(factor) else 1.0
+
 
 @dataclass
 class GrainState:
@@ -219,8 +255,13 @@ def dissolution_rate(
     solubility_mol_l: float = 0.0,
     rate_constant_mol_m2_s: float = 0.0,
     temperature_c: float = 25.0,
+    arrhenius_ea_j_mol: float = 0.0,
 ) -> float:
-    """返回该等效球群当前的溶解速率（mol/s，只溶解不沉淀）。"""
+    """返回该等效球群当前的溶解速率（mol/s，只溶解不沉淀）。
+
+    temperature_c 只进 calcite_pwp 的 k(TK)；其余模型的速率常数默认 25 ℃
+    常数，靠 arrhenius_ea_j_mol>0 时的温度倍率随温度缩放（=0 时完全不变）。
+    """
     area = float(area_m2)
     if not math.isfinite(area) or area <= 0.0:
         return 0.0
@@ -230,17 +271,20 @@ def dissolution_rate(
     if model == RATE_INERT:
         return 0.0
 
+    # Ea=0（默认）时 factor≡1；PWP 的温度已含在 k(TK) 内，保持 Ea=0 不叠加。
+    factor = arrhenius_temperature_factor(temperature_c, arrhenius_ea_j_mol)
+
     if model == RATE_MASS_TRANSFER:
         cs = max(0.0, float(solubility_mol_l)) * 1000.0  # mol/L -> mol/m³
         kd = max(0.0, float(kd_m_s))
         driving = max(0.0, 1.0 - omega)
         # kd 的单位 m/s 乘 mol/m³ 得 mol m-2 s-1
-        return area * kd * cs * driving
+        return area * kd * cs * driving * factor
 
     if model == RATE_CALCITE_PWP:
         k = calcite_pwp_k(ph, co2_molality, temperature_c)
         driving = 1.0 - omega ** (2.0 / 3.0)
-        return area * max(0.0, k * max(0.0, driving))
+        return area * max(0.0, k * max(0.0, driving)) * factor
 
     if model == RATE_TST:
         k = max(0.0, float(rate_constant_mol_m2_s))
@@ -248,7 +292,7 @@ def dissolution_rate(
             cs = max(0.0, float(solubility_mol_l)) * 1000.0
             k = max(0.0, float(kd_m_s)) * cs
         driving = max(0.0, 1.0 - omega)
-        return area * k * driving
+        return area * k * driving * factor
 
     raise ValueError(f"未知溶解速率模型: {model!r}")
 
@@ -265,6 +309,7 @@ def integrate_dissolution(
     solubility_mol_l: float = 0.0,
     rate_constant_mol_m2_s: float = 0.0,
     temperature_c: float = 25.0,
+    arrhenius_ea_j_mol: float = 0.0,
     max_substeps: int = 16,
 ) -> float:
     """在 dt 内显式积分溶解量，返回实际溶解的摩尔数（不会超过库存）。
@@ -283,6 +328,7 @@ def integrate_dissolution(
         solubility_mol_l=solubility_mol_l,
         rate_constant_mol_m2_s=rate_constant_mol_m2_s,
         temperature_c=temperature_c,
+        arrhenius_ea_j_mol=arrhenius_ea_j_mol,
     )
     rate0 = dissolution_rate(state.area_m2(), model, **kwargs)
     if rate0 <= 0.0:
@@ -304,6 +350,149 @@ def integrate_dissolution(
             state.moles = 0.0
             break
     return total
+
+
+def precipitation_rate(
+    area_m2: float,
+    model: str,
+    *,
+    si: Optional[float] = None,
+    ph: float = 7.0,
+    co2_molality: float = 0.0,
+    kd_m_s: float = 0.0,
+    solubility_mol_l: float = 0.0,
+    rate_constant_mol_m2_s: float = 0.0,
+    temperature_c: float = 25.0,
+    arrhenius_ea_j_mol: float = 0.0,
+) -> float:
+    """返回该等效球群当前的析出速率（mol/s，只沉淀不溶解）。
+
+    与 dissolution_rate 共用同一套速率常数与温度倍率，只把驱动力换成过饱和
+    方向：
+      mass_transfer: kd·A·Cs·(Ω-1)
+      calcite_pwp:   A·k·(Ω^(2/3)-1)
+      tst:           A·k·(Ω-1)
+    Ω<=1 时返回 0；inert 永不析出。
+    """
+    area = float(area_m2)
+    if not math.isfinite(area) or area <= 0.0:
+        return 0.0
+    omega = _omega(si)
+    if omega <= 1.0:
+        return 0.0
+    model = str(model)
+
+    if model == RATE_INERT:
+        return 0.0
+
+    factor = arrhenius_temperature_factor(temperature_c, arrhenius_ea_j_mol)
+
+    if model == RATE_MASS_TRANSFER:
+        cs = max(0.0, float(solubility_mol_l)) * 1000.0
+        kd = max(0.0, float(kd_m_s))
+        return area * kd * cs * (omega - 1.0) * factor
+
+    if model == RATE_CALCITE_PWP:
+        k = calcite_pwp_k(ph, co2_molality, temperature_c)
+        return area * max(0.0, k * (omega ** (2.0 / 3.0) - 1.0)) * factor
+
+    if model == RATE_TST:
+        k = max(0.0, float(rate_constant_mol_m2_s))
+        if k <= 0.0:
+            cs = max(0.0, float(solubility_mol_l)) * 1000.0
+            k = max(0.0, float(kd_m_s)) * cs
+        return area * k * (omega - 1.0) * factor
+
+    raise ValueError(f"未知析出速率模型: {model!r}")
+
+
+def integrate_precipitation(
+    state: GrainState,
+    dt: float,
+    model: str,
+    *,
+    si: Optional[float] = None,
+    ph: float = 7.0,
+    co2_molality: float = 0.0,
+    kd_m_s: float = 0.0,
+    solubility_mol_l: float = 0.0,
+    rate_constant_mol_m2_s: float = 0.0,
+    temperature_c: float = 25.0,
+    arrhenius_ea_j_mol: float = 0.0,
+    max_substeps: int = 16,
+    max_moles: Optional[float] = None,
+    fixed_area_m2: Optional[float] = None,
+) -> float:
+    """在 dt 内显式积分析出量，返回实际析出的摩尔数。
+
+    max_moles 是调用方按"本单元可用溶解元素"算出的硬上限，防止把
+    浓度压成负数；None 表示不设上限（仅用于单元测试）。
+    析出会让晶粒长大，面积按 (m/m0)^(2/3) 增加。
+    fixed_area_m2 非 None 时固定用该面积（均相成核首步）：新晶核的
+    initial_moles 是极小种子，按 (m/m0)^(2/3) 计算会在首步指数爆炸。
+    """
+    if state is None:
+        return 0.0
+    dt = float(dt)
+    if not math.isfinite(dt) or dt <= 0.0:
+        return 0.0
+    limit = float("inf") if max_moles is None else max(0.0, float(max_moles))
+    if limit <= 0.0:
+        return 0.0
+
+    kwargs = dict(
+        si=si, ph=ph, co2_molality=co2_molality, kd_m_s=kd_m_s,
+        solubility_mol_l=solubility_mol_l,
+        rate_constant_mol_m2_s=rate_constant_mol_m2_s,
+        temperature_c=temperature_c,
+        arrhenius_ea_j_mol=arrhenius_ea_j_mol,
+    )
+    fixed_area = (
+        None if fixed_area_m2 is None else max(0.0, float(fixed_area_m2)))
+
+    def _area() -> float:
+        return fixed_area if fixed_area is not None else state.area_m2()
+
+    rate0 = precipitation_rate(_area(), model, **kwargs)
+    if rate0 <= 0.0:
+        return 0.0
+    substeps = max(1, int(max_substeps))
+    if rate0 * dt > 0.10 * max(state.moles, 1e-18):
+        substeps = max(substeps, 16)
+    sub_dt = dt / float(substeps)
+
+    total = 0.0
+    for _ in range(substeps):
+        rate = precipitation_rate(_area(), model, **kwargs)
+        if rate <= 0.0:
+            break
+        dm = min(rate * sub_dt, limit - total)
+        if dm <= 0.0:
+            break
+        state.moles += dm
+        total += dm
+        if total >= limit:
+            break
+    return total
+
+
+def nucleation_state(
+    precipitated_moles: float,
+    water_liters: float,
+) -> GrainState:
+    """由首次成核析出量构造等效球群状态。
+
+    initial_moles 取首批析出量：之后继续长大会让 area_m2() 按
+    (m/m0)^(2/3) 增长；若后续被重新溶解到 m0 以下，面积也会正确缩小。
+    """
+    moles = max(0.0, float(precipitated_moles))
+    area = max(0.0, float(water_liters)) * NUCLEATION_AREA_M2_PER_L
+    return GrainState(
+        moles=moles,
+        initial_moles=moles if moles > 0.0 else 1e-18,
+        initial_area_m2=area,
+        initial_radius_m=0.0,
+    )
 
 
 def gas_liquid_transfer(

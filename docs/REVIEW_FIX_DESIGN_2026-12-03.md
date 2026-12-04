@@ -1,0 +1,786 @@
+# PhreeGUI 审查复核与修复设计
+
+> 对象：`D:\PythonProject\PhreeGUI`（当前工作树，HEAD `27baf46`，未提交改动 91 项）
+> 依据：`CODE_REVIEW_2026-12-03.md`（评审的是 `E:\PhreeGUI-master` 快照）
+> 性质：**设计文档，不含任何代码改动**。本文件是本轮唯一的落盘产物。
+> 方法：逐条对照当前源码复核评审结论；行号一律以当前工作树为准（评审行号已整体漂移）。
+
+---
+
+## 0. 结论
+
+1. **三个 P0 在当前仓库全部成立**，且比评审描述的更严重一点：重置不仅不回退，还只是"让界面显示 0"。
+2. 评审的 12 条 P1 中：**8 条成立、3 条已部分过时、1 条需改写**（见 §1.2）。过时的主要是 `pytest`、`.git`、`utils.DATABASE_PATHS` 三项——仓库在评审之后已经动过。
+3. **真正重置的可行方案**：worker 线程内原子 `reset_all()` + 完成 ack；PhreeqcRM **复用不重建**；用空平衡相块强制清相；CPU / Taichi 各补一个 `clear_all()`；GUI 按钮改为单一状态机。工作量约 3–4 人日。
+4. **回退拆成两个不同语义**：`撤销`（LIFO、严格等价于"从未投放"，仅在未推进时可用）与 `移除`（移除剩余物，允许不可逆，随时可用）。评审提出的 checkpoint 快照方案不适合做"撤销"（理由见 §2.3），只适合做重置。
+5. **拆分 5325 行主程序可行且值得做**：`QOpenGLWrapper`（464 行）可无痛提取；`SimulationWorker`（2107 行）在把 19 处 `main_window.` 引用换成注入依赖后可独立；面板代码再拆 ~1100 行。分四步走，主文件可降到 ~1600 行，总工作量 6–8 人日，风险可控。
+6. 当前工作树有 91 项未提交改动，**任何重构开始前必须先提交或建分支**，否则拆分 diff 与在制品混在一起无法回滚。
+
+---
+
+## 1. 评审逐条复核（当前仓库）
+
+### 1.1 P0 三条
+
+| # | 评审结论 | 当前状态 | 当前证据 |
+|---|---|---|---|
+| P0-1 投放不可撤销 | 成立 | 全仓库无 `undo` / `remove_particle` / `delete_particle` 的生产实现；投放只 append | `coupled_chemistry_physics_gui.py:1095` `add_particles_request`、`:1252` `place_substance_request`，无返回值/回执/台账主键 |
+| P0-2 无法删除特定单元 | 成立 | `inventory_table` 仍为 4 列只读表（相态/物质/总量/单位），无右键菜单、无行级操作 | `coupled_chemistry_physics_gui.py:3581-3584`；全量清空仅 `:4876` 的 `setRowCount(0)` |
+| P0-3 重置不回退 | 成立，且范围更大 | `reset_simulation()` 只做 `stop + 清标签/表格/分布图`，**从不通知 worker**；worker 无任何 reset 槽 | `coupled_chemistry_physics_gui.py:4841-4880`；worker 类 `:331-2437` 内检索 `reset` 只命中 `_reset_chem_clock`（化学时钟），无 `reset_all`/`reset_requested` |
+
+补充（评审未写、但同属 P0-3 状态机）：
+
+- `reset_btn` 在 `start_simulation()` 里被禁用（`:4805`），在 `stop_simulation()` 里启用（`:4831`），`toggle_pause()`（`:4810`）完全不碰它。结果是**暂停中不能重置**，只有"完全停止"后才能点，而"完全停止"本身也不回退。
+- `reset_simulation()` 会硬写 `frame_label/particle_label = "0"`（`:4846-4852`），但下一次 `on_simulation_update` 又把真实值刷回来——界面在重置后的一瞬间"撒谎"。
+
+### 1.2 P1 十二条（当前事实）
+
+| # | 评审断言 | 当前事实 | 状态 |
+|---|---|---|---|
+| 1 | 4 篇 SSFR 文档各给一套参数 | `SSFR_BLUR_SIGMA=3.0`、`SSFR_DEPTH_SIGMA=0.04`、`SIGMA_A=1.1`、`SPEC_POWER=30.0`、世界半径 `PARTICLE_RADIUS*1.2≈0.012` | **成立**（`config.py:178-197`） |
+| 2 | 厚度篇说 MRT 单 pass，双边篇说改独立 Pass | 未逐字重读两篇，但两篇并存且无 `superseded` 标记 | 成立（文档治理层面） |
+| 3 | "奇数次滤波多一次 1×1 拷贝"是核心修复 | `SSFR_FILTER_INTERVALS=[1,1,2,2,4,4]` 恒偶数 → 该分支不可达 | **成立**（`config.py:178`） |
+| 4 | `_save_depth_texture()` 无参调用 | 签名仍为 `(self, name)` | **成立**（`opengl_renderer.py:1667`） |
+| 5 | `--scene acid_base` 静默失效 | `findText(args.scene)` 搜中文显示名，key 恒查不到 | **成立**（`run_modular_system.py:64-67`） |
+| 6 | "每次点击 5 个 / 三种液体 / 超限自动截断" | 默认 8 个（可调）；液体类型由场景/物质库扩展；容量不足 `raise RuntimeError`（D4） | **成立**（`gui:4029-4030`、`gui:1123-1127`） |
+| 7 | 基线 "2 failed, 73 passed"；无 pytest | `.venv` 内 **pytest 9.2.0**；当前收集 **296 tests, 1 error**（错误来自 `SPlisHSPlasH/extern/pybind/tests` 的外部测试）；`requirements.txt` 仍无 pytest | **部分过时**：pytest 有了，但"测试不可在新环境复现"仍成立 |
+| 8 | 交付物没有 `.git` | 当前仓库**有** `.git`（HEAD `27baf46`），但工作树 **91 项**未提交 | **过时**：无 git 不成立；WIP 混乱成立 |
+| 9 | 跨线程共享 MeshSystem 未修 | 鼠标只发 Signal；`add_particles_request`/`place_substance_request` 由 worker 线程排队执行 | **已修**（评审自己列为"已修"） |
+| 10 | 数据库三个真源 | `utils.py:34-46` 已改为转发 `phreeqc_config`，第三个真源**已消除**；但 `phreeqc_config.py:1017` 的错误文案仍写"唯一真源是仓库根 phreeqc.dat"，与 `find_phreeqc_database()`（merged 优先，`:205-217`）矛盾 | **部分修复**：代码收敛了，文案没收敛 |
+| 11 | 引用的 `prompt.txt` / `test_ssfr_fix.py` / `test_gui_fix.py` / `.old/*` 不存在 | 前三个仍不存在（4 篇 md 仍在引用）；`.old/` 目录**现在存在** | **部分过时** |
+| 12 | README_en "Python 3.8+"；用户手册 moderngl 可选 | `README_en.md:18` 仍写 3.8+；`README.md:30-32` 写的是 win_amd64 + CPython 3.12 wheel | **成立** |
+
+### 1.3 P2 复核
+
+| 项 | 当前事实 |
+|---|---|
+| 假锁 | 不止一把锁：`mesh_system.py:322-327` 的 `_physics_lock`、`_physics_thread`、`_physics_running`、`_physics_result_ready`、`_physics_budget_ms` **全部只有定义、零引用**（全仓库检索，仅定义行命中） |
+| 巨型类/方法内类 | `SimulationWorker` 331–2437（2107 行）；`CoupledSimulationMainWindow` 2450–5289（2840 行）；`QOpenGLWrapper` 仍定义在 `create_right_panel` 方法体内（4009–4472，464 行）。但评审说的 `parent().parent()` 已不存在，类内只依赖构造参数 `renderer`/`mesh_system` |
+| 测试体系 | 无 `pytest.ini`/`pyproject.toml`/CI；`requirements.txt` 无 pytest；收集期被 vendored 的 `SPlisHSPlasH/extern/pybind/tests` 打断（1 collection error） |
+| cwd 污染 | `chemical_warnings.log` 当前 **151.5 MiB**（158,897,176 B）；另有两个 `coupled_simulation.*` 输出留在仓库根；日志无轮转 |
+| 死代码 | `utils.py:48` `INITIAL_SOLUTIONS`、`:180` `assign_initial_solutions()`、`:71` `initialize_phreeqcrm()` 均无生产调用方（仅 `.old/` 归档代码引用） |
+| 行号漂移 | 评审的 `reset_simulation:4125`、`inventory_table:2926`、`QOpenGLWrapper:3321` 在当前树分别为 `4841`、`3581`、`4009`。**以文档行号为准的验收/修复都会找错位置** |
+
+---
+
+## 2. P0 总设计：补上"反向路径"
+
+### 2.1 五个操作语义（先定词，再写码）
+
+| 操作 | 语义 | 对物理引擎 | 对化学状态 | 对时间/热学 | 何时可用 |
+|---|---|---|---|---|---|
+| 暂停 | 停表，保留一切 | 不动 | 不动 | 不动 | 运行中 |
+| 停止 | 停表 + 保留进度（现状） | 不动 | 不动 | 不动 | 运行/暂停 |
+| **重置** | 回到"初始化完成、尚未投放、t=0" | 清空全部用户粒子 | 清空全部粒子/单元/固气库存 | 时间/热学/火头全部归零 | 任意状态（运行/暂停时弹确认） |
+| **撤销** | 反演**最近一次投放**，等价于"从未投放" | LIFO 截断该批粒子 | 清除该批按 id 的化学行 | 要求投放后未推进（见 §4.1） | 仅当 `frame_count` 未变 |
+| **移除** | 定向删除某次投放的**剩余物**（不可逆） | 删除该批粒子/静止颗粒 | 扣除该批剩余库存；已反应部分追不回 | 不回退 | 任意状态 |
+
+**硬规则**：撤销与移除必须是两个入口、两套文案。把"移除剩余物"叫"撤销"就是新的假成功信号（D4 所禁止的那类）。
+
+### 2.2 三个不能碰的不变量
+
+1. **D1**：启动/重置后场必须是"无粒子 + 中性水平衡背景"，不允许残留任何粒子或相库存。
+2. **D3**：化学状态按稳定 `particleId` 索引。任何重排/重编号都必须伴随显式重映射，否则硬失败。
+3. **D7**：全进程只允许一个 `PhreeqcRM` 活实例。重置**只能复用**，不能销毁重建，也不能新建第二实例。
+
+### 2.3 为什么评审的 checkpoint 方案不适合做"撤销"
+
+评审建议每次投放前压一份 `(ids, solutions, cell_ids, fluid_types)` 快照、撤销时整体恢复。逐条评估：
+
+1. **快照按 max_id 分配**。Taichi 后端的流体 id 从墙粒子数 `_n_boundary≈61936` 起（`taichi_mesh_system.py:271,419`），`_ensure_solution_rows` 按 `max_id+1` 分配（`coupled_simulation.py:1968`）。一份快照光 solutions 就是 61936×n_comps×8 B ≈ 2.5 MB 起步，20 层 50 MB 起。评审按 20000 粒子估的 16 MB 只适用于 CPU 后端。
+2. **更关键的是语义**：快照能恢复的只有 Python 侧数组。以下状态**不可回退**：
+   - PhreeqcRM 内部已执行的相平衡/动力学积分（EQ 块库存、气相摩尔）；
+   - `accumulated_chem_dt`、热学场、火头、气泡位置与已逸出气体；
+   - `rm` 已登记的组分/SELECTED_OUTPUT 列（只增不减）。
+   恢复数组后再跑一步，`SetConcentrations` 会用"旧浓度"覆盖 rm，但相库存仍按 rm 自己的账走——**恢复出来的状态不是历史状态**。
+3. checkpoint 能正确服务的场景是"回到投放前"，而"回到 t=0"就是**重置**。把它用于撤销，等于把重置包装成撤销，语义更混乱。
+
+**结论**：撤销走"LIFO 截断 + 未推进门槛"（§4），重置走"全量清空 + 背景重建"（§3）。
+
+---
+
+## 3. P0-3 真正重置：详细设计
+
+### 3.1 契约（用户可观察）
+
+> 重置 = 在 worker 线程内原子地销毁当前所有粒子、固/气库存与化学/热学/火头状态，把物理、化学、渲染恢复为"刚完成 initialize、尚未投放"的状态；PhreeqcRM 实例与数据库不重建。UI 在收到完成 ack 之后才显示 0，任何时刻不得先归零后清场。
+
+### 3.2 状态清点表（重置必须覆盖的全部状态）
+
+#### A. `SimulationWorker`（`gui:331-2437`）
+
+| 状态 | 重置动作 |
+|---|---|
+| `simulation_timer` | `stop()` |
+| `is_running` / `is_paused` | `False` |
+| `_failure_reported` | `False` |
+| `ph_accounting` | 全键归零 |
+| `_solid_batches` / `_bubbles` / `_pending_bubble_clusters` | `clear()` |
+| `_bubble_serial` | `0` |
+| 设置镜像（`liquid_molarity`、`solid_grain_radius_m`、heater/vessel/combustion/fire、速度、子步、化学步参数、分布指标） | **保留**，重置后重新下发一次 `_apply_chem_settings()` 即可 |
+
+#### B. `CoupledSimulation`（`coupled_simulation.py:292-509`）
+
+| 状态 | 重置动作 |
+|---|---|
+| `_particle_solutions` / `_particle_solution_ready` / `_particle_cell_ids` / `_row_ids` | 置 `None`（释放内存；下次播种重建） |
+| `_fluid_type_by_id` / `_liquid_fuel_fraction` | 置 `None` |
+| `chem_field` | `reset_cell_assignments()`；`reaction_dt=0`；`phreeqc_conc` 清零（下一步全量写） |
+| `_initial_equilibrium_conc` / `pure_water_cells` | 重算（RunCells 瞬时平衡，见 §3.4） |
+| `_chem_mapped_mask` / `_chem_mapped_frame` / `_chem_step_executed` | `None` / `-1` / `False` |
+| `frame_count` / `accumulated_chem_dt` / `_physics_time_since_chem` | `0` |
+| `_solid_phase_moles` / `_gas_comp_moles` / `_solid_kinetics` / `_residue_moles` / `_pending_solution_moles` | 每单元 `{}` |
+| `_pending_phase_cells` / `_pending_gas_cells` / `_gas_kinetic_cells` | `clear()` |
+| `_equilibrium_phase_assignment` / `_gas_phase_assignment` | 全 `-1`，随后按 §3.4 强制清相 |
+| `_gas_transfer_area` | 归零 |
+| `_phase_molar_mass_g` / `_fire_burning_keys` / `_water_activity_by_cell` | 清空 / 清空 / 全 1 |
+| `_combustion_heat_w` / `_oxidizer_heat_w` / `_oxidizer_o2_used_mol` / `_last_vapor_moles` / `_decomposition_heat_w` / `_h2o2_heat_w` / `_last_phase_transition_stats` | 归零/重置 |
+| `thermal` / `vessel` / `fire` | `thermal.reset()`（`:373`）、`vessel.reset()`（`:243`）、`fire.reset()`（`:318`）；三者都保留各自配置（加热器/开口/蔓延参数） |
+| `combustion` | 无状态，配置保留 |
+| `gas_film.species_moles` / `_gas_film_seeded` | 每单元 `{}` / `False`（下一帧按大气重新铺氧） |
+| `headspace_pressure_bar` / `failure_reason` | 由 `vessel.reset()` 后的值重取 / `None` |
+| `_registered_substances` / `_next_solid_block` / `_next_gas_block` / `n_comps` / `comp_names` | **保留**（rm 侧只增不减，计数器保持单调） |
+
+#### C. 物理后端
+
+| 后端 | 重置动作 |
+|---|---|
+| Taichi | `ps.particle_num[None]=_n_boundary`（墙粒子 `[0,_n_boundary)` 原样保留）；`ps.fluid_particle_num=0`；`_static_count=0`；`static_particle_count=0`；`_static_pid_mask[:]=False`；`_static_row_by_pid.clear()`；`current_frame=0`；`last_mesh_update=-MC_MESH_UPDATE_INTERVAL`；`_dev_n=-1`；`_fluid_type_by_id` 清空；`sync_particle_data()` 后 `current_particle_num==0` |
+| CPU | `fm.setNumActiveParticles0(0)` → `fm.reset()`（把邻域点集 resize 到 0）→ `performNeighborhoodSearch()` → `sync_particle_data()`；`_skip_physics_count=0`；`current_frame=0`；`last_mesh_update` 复位 |
+
+> 注意：Taichi 的用户粒子全部在墙粒子行之后，所以"切到 `_n_boundary`"是一刀清空，不会碰容器墙。**绝不能只把 `fluid_particle_num` 置 0**——`sync_particle_data` 是按 `material_fluid` 过滤导出的（`taichi:766`），流体行还在数组里就仍会被导出、仍会被渲染。
+
+#### D. 渲染器
+
+| 状态 | 动作 |
+|---|---|
+| `particle_count` / `colored_particle_count` | **两个都要归零**。现在 `update_particles(empty)` 只清前者（`opengl_renderer.py:919`）；后者残留会让重置后新粒子沿用旧颜色（`fill_new_particle_colors` 的 `n > colored` 门槛失效）。新增 `reset_particles()` 一并清 |
+| `solid_positions/radii/flame/burning`、`gas_positions/radii` | 空数组 |
+| 网格/深度相关标志 | `last_mesh_update` 强制过期（若走 MC 网格路径）；SSFR 路径无需处理 |
+
+#### E. GUI（主线程，在 ack 之后执行）
+
+`frame_label`、`particle_label`、`chem_step_label`、`chem_time_label`、温度/压力/燃烧/火焰/容器标签、`concentration_viz`、`last_ph_data`、`last_particle_field`、`_flame_rgb/_flame_mask`、`_phase_totals`、`inventory_table` 行数、`inventory_summary`、色标、`_pressure_warn/_vessel_burst_shown/_fire_warn`。**相机不复位**（另设"重置视角"按钮，`reset_camera_view:4882`）。
+
+### 3.3 线程模型与信号顺序（最容易写错的地方）
+
+推荐：**异步请求 + 完成 ack**，不用 `BlockingQueuedConnection`。
+
+```
+GUI 线程                                   worker 线程
+──────────                                 ────────────
+reset_simulation()
+  ├─ 弹确认（运行/暂停时）
+  ├─ ui_state = RESETTING（全按钮禁用）
+  ├─ worker_reset_requested.emit() ───────► reset_all()
+  │                                           ├─ 停 timer
+  │                                           ├─ clear_all()（物理）
+  │                                           ├─ coupled_sim.reset_state()（化学/热学）
+  │                                           ├─ 发空 particles/static/bubbles/inventory
+  │                                           └─ reset_completed.emit(ok, msg) ──┐
+  │                                                                               │
+  └─ on_reset_completed(ok, msg) ◄───────────────────────────────────────────────┘
+        ├─ 再发一次空数据到 renderer（幂等兜底）
+        ├─ 清全部 GUI 标签/表格/分布图
+        ├─ ui_state = EMPTY
+        └─ 状态栏"已重置"
+```
+
+**三个必须写进代码注释的坑**：
+
+1. **FIFO 顺序**：worker 在重置前可能已经排了几个 `particles_updated`/`simulation_updated`。同线程→同接收者的 queued 信号按发射顺序投递，所以这些旧信号一定在 `reset_completed` 之前到达。**因此 UI 归零必须放在 `on_reset_completed` 里，而不是 emit 之后立刻做**——否则旧帧数据会把刚清零的标签/渲染又刷回去。
+2. **不要用 `BlockingQueuedConnection`**：worker 正在跑一帧（物理 3 子步 + 化学 RunCells）时，GUI 会整段冻结，低配机上可感知。若坚持阻塞式，至少加"重置中"遮罩，并接受冻结。
+3. **ack 之前 worker 可能没有 `coupled_sim`**（启动初始化定时器还没跑完）：`reset_all` 必须允许 `coupled_sim is None`，只清物理 + GUI + ack，不得抛异常。
+
+**看门狗**：GUI 侧起一个 8 s 单次定时器；超时则提示"重置超时（worker 正忙），请重试"，恢复按钮状态但不假装成功。`reset_completed` 到达后取消。
+
+### 3.4 PhreeqcRM 的复位（复用实例，只清状态）
+
+在 `CoupledSimulation.reset_state()` 内、物理清空之后执行：
+
+1. `require_rm_mapped(rm, "reset_state")`（映射在应用启动 `initialize_grid_distribution` 时已建立，`phreeqc_config.py:894`；此处只做护栏）。
+2. 确保"空平衡相块"已在 rm 中定义：`RunString(False, True, True, _empty_equilibrium_phases_block_input(_EMPTY_EQ_BLOCK_INDEX))`。
+3. 全单元强制指向空块/无气相：
+   - `InitialEquilibriumPhases2Module([_EMPTY_EQ_BLOCK_INDEX] * n_cells)`；
+   - `InitialGasPhases2Module([-1] * n_cells)`。
+4. `SetTime(0.0)`；`SetTimeStep(0.0)`；`SetConcentrations(_create_initial_concentration_array_for_phreeqcrm())`；`RunCells()`。
+5. 用 `GetConcentrations()` 重算 `_initial_equilibrium_conc` 与 `pure_water_cells`（等价于把 `_initialize_particle_chemistry` 的"单元场"部分抽成 `_reset_cell_field_to_background()` 复用；粒子部分因 0 粒子自然跳过）。
+6. `accumulated_chem_dt=0` 后，下一步化学步的 `rm.SetTime(accumulated_chem_dt)`（`coupled_simulation.py:3656`）自然从 0 起算。
+
+**必须保留**：
+
+- `rm` 实例本身（D7，销毁重建会触发"第二个活实例"守卫，且 `_register_rm` 台账不允许）；
+- `n_comps` / `comp_names` / `_registered_substances`（组分与 SELECTED_OUTPUT 列只增不减，删不掉也不必删）；
+- `_next_solid_block` / `_next_gas_block`（**不要**归零：块号在 rm 内部已定义过，回退号段可能撞上历史块）。
+
+**待探针验证的三件事**（写代码前先做 10 行小探针，别凭猜测）：
+
+1. `EQUILIBRIUM_PHASES 2000000` 同号块**重复定义**是否被接受（每次 reset 都会重发一次）；若报错，改为"仅首次定义，后续只做 `InitialEquilibriumPhases2Module`"。
+2. `InitialGasPhases2Module([-1]*n)` 是否等于"清空气相"（当前生产代码只在存在 `>=0` 分配时调用它，`_reapply_phase_assignments:1867-1870`，-1 的清空语义从未被实测）。
+3. `RunCells(t=0, dt=0)` 之后，PHREEQC 动力学状态是否完全归零（若否，补充一次 `SetTimeStep(0)` + 初值浓度覆盖的行为验证，并把结论写进验收测试）。
+
+### 3.5 两后端新增 API
+
+```python
+# MeshSystem / TaichiMeshSystem 都要实现
+def clear_all(self) -> None: ...
+def truncate_particles(self, n_active: int) -> None: ...   # 为撤销准备（§4.4）
+```
+
+- **Taichi `clear_all`**：按 §3.2-C 逐项执行。墙粒子计数 `_n_boundary` 只在 `__init__` 建立一次（`:271`），重置不改它。
+- **CPU `clear_all`**：`fm.setNumActiveParticles0(0)`；`fm.reset()`（`FluidModel::reset` 内部会 `resize_point_set(...,0)` 并把 id 重写成行号，`mesh_system.py:816-820` 的注释已记录这一行为）；再 `performNeighborhoodSearch()` + `sync_particle_data()`。CPU 后端没有静止固体（`add_static_particles` 直接硬失败，`:886-897`），无需清静态。
+- **Taichi 的坑**：不要为重置去"删粒子数组"——Taichi 没有 remove API；重置的一刀切在 `particle_num` 上，而不是逐粒子删除。
+
+### 3.6 GUI 状态机（单一真源）
+
+引入 `UiState` 枚举 + `_apply_ui_state()`，按钮状态**只在这一个函数里改**，删除 `start/stop/toggle_pause` 里的零散 `setEnabled`。
+
+| 状态 | 开始 | 暂停/继续 | 停止 | 重置 |
+|---|---|---|---|---|
+| `EMPTY`（启动完成/刚重置） | ✅ | ✗ | ✗ | ✗（无内容可重置） |
+| `RUNNING` | ✗ | ✅（"暂停"） | ✅ | ✅（确认框） |
+| `PAUSED` | ✗ | ✅（"继续"） | ✅ | ✅（确认框） |
+| `STOPPED`（有进度） | ✅（继续跑） | ✗ | ✗ | ✅ |
+| `RESETTING` | ✗ | ✗ | ✗ | ✗ |
+
+实现要点：
+
+- `is_running/is_paused/reset_btn.isEnabled()` 三处手工同步（现状）全部删除，改由 `ui_state` 派生。
+- 运行中点重置 → `QMessageBox.question`："将清空当前所有粒子与化学状态，且不可撤销。继续？"
+- 重置成功后进 `EMPTY`；若启动初始化尚未完成，进 `EMPTY` 但开始按钮保持禁用，待 `on_simulation_initialized(True)` 再启用（现有逻辑 `:4660-4672` 保留）。
+
+### 3.7 验收（A3/A4/A5，修正评审的 A4）
+
+| 编号 | 断言 |
+|---|---|
+| A3 | 投放 8 粒子 + 推进 5 帧 → 重置 → `mesh.current_particle_num==0`；`coupled_sim.frame_count==0`；`accumulated_chem_dt==0`；`_particle_solutions is None`；`renderer.particle_count==0` 且 `colored_particle_count==0`；所有固/气库存为空；`inventory_table.rowCount()==0` |
+| A4 | 重置 → 再投放 → 步进一帧：无异常；粒子 id **单调且唯一**。**Taichi 下 id 从 `_n_boundary`（≈61936）重新开始，不是从 0**；CPU 下从 0 开始。评审写的"id 从 0 重新连续"只对 CPU 成立 |
+| A5 | 任意时刻 `particle_label` 的文本 == `mesh.current_particle_num` == 最近一帧 `stats["n_particles"]`。建议在 `on_simulation_update` 里加一条 dev 断言，先把现状的偏差暴露出来 |
+
+测试落点：
+
+- `test_gui_worker_settings.py` 扩展（headless、stub mesh/rm）：`test_reset_all_clears_worker_state_and_acks`、`test_reset_all_tolerates_missing_coupled_sim`、`test_reset_ui_ack_ordering`（模拟旧信号先于 ack，断言最终 UI 为 0）。
+- 真机集成测试标记 `@pytest.mark.slow`（需 taichi + phreeqcrm）：`test_reset_returns_to_initial_background`（重置后取 `_initial_equilibrium_conc` 与启动值对照，pH≈6.997 量级）。
+
+### 3.8 工作量
+
+| 项 | 人日 |
+|---|---|
+| `CoupledSimulation.reset_state()` + 背景重建抽取 | 1.0 |
+| Taichi `clear_all` + CPU `clear_all` | 0.5 |
+| worker `reset_all` + 信号 + 看门狗 | 0.5 |
+| GUI 状态机重构 | 0.5 |
+| 测试与真机验证 | 1.0 |
+| 合计 | **3–4** |
+
+---
+
+## 4. P0-1 撤销：设计
+
+### 4.1 语义与可用条件
+
+**撤销 = 反演最近一次投放，且结果必须与"这次投放从未发生"等价。** 因此设硬门槛：
+
+```
+可撤销 ⇔ 该投放之后 mesh.current_frame 与 coupled_sim.frame_count 均未变化
+        且 accumulated_chem_dt 未变化
+        且该投放不是"点火"（spark 无投放物，不可反演）
+```
+
+一旦推进过任何一帧（物理或化学），"撤销"按钮置灰，提示：
+
+> 投放后仿真已推进，无法无损撤销。可"移除该投放（不可逆）"或"重置"。
+
+理由见 §2.3：已发生的 RunCells、相溶解、热学与气泡迁移不可反演。**宁可拒绝，也不给假撤销。**
+
+### 4.2 投放台账（P0-1 与 P0-2 的共同地基）
+
+在 worker 内新增 append-only 台账（`_solid_batches` 已有雏形，`gui:1390-1413`，但只覆盖固体且无主键）：
+
+```python
+@dataclass(frozen=True)
+class PlacementRecord:
+    placement_id: int          # 单调递增
+    kind: str                  # "fluid" | "solid" | "gas" | "spark"
+    frame: int                 # coupled_sim.frame_count
+    chem_time: float           # accumulated_chem_dt
+    pids: tuple[int, ...]      # 流体/静止颗粒的稳定 id
+    fluid_type: int | None
+    substance_key: str
+    phase_name: str | None
+    moles: float
+    cell_moles: dict[int, float]
+    bubble_ids: tuple[int, ...]
+    position: tuple[float, float, float]
+```
+
+- `add_particles_request` / `place_substance_request` 成功后**只追加**，失败不记。
+- 记录不可变；"移除"不改历史，另记 `removed_at_frame`。
+- 这条台账同时是 P0-2 的"投放记录"数据源（§5.1）。
+
+### 4.3 撤销实现（单批 LIFO）
+
+```
+undo_last_placement():
+  1. rec = 台账中最后一个 kind != "spark" 且未移除的记录
+  2. 校验 §4.1 门槛；不满足 → 返回明确拒绝原因
+  3. 按 kind 分支：
+     fluid → mesh.truncate_particles(rec.pids[0])   # 该批在尾部
+             coupled_sim.discard_particle_ids(rec.pids)
+     solid → mesh.truncate_static(rec.pids)         # Taichi：静止行在尾部
+             coupled_sim.remove_solid_batch(rec)    # 扣回 remaining + kinetics + pending
+     gas   → worker._bubbles 移除对应 bubble_ids
+             coupled_sim.remove_gas_cells(rec.cell_moles)  # 扣回剩余气相
+  4. 若 rec 是台账最后一项：pop；否则标记 removed（中间项只能"移除"不能"撤销"）
+  5. emit 空/更新后的 static_solids、bubbles、particles
+  6. 返回 UndoReport(removed_particles, removed_moles, message)
+```
+
+**化学侧 `discard_particle_ids(ids)`**（新增）：
+
+- `_particle_solutions[ids] = 0`；`_particle_solution_ready[ids] = False`；`_particle_cell_ids[ids] = -1`；
+- `_fluid_type_by_id[ids] = 0`；`_liquid_fuel_fraction[ids] = 0`；`fire.clear_ids(ids)`（新增，清 `_ignited/_kindling`）；
+- 重算 `_update_particle_mapping()`（0 粒子时映射为空）；
+- 不触碰 rm（该批从未参与 RunCells，门槛保证）。
+
+### 4.4 两后端的"截断"原语
+
+**Taichi（主后端）**
+
+```python
+def truncate_particles(self, first_pid: int) -> None:
+    # 前提：first_pid 之后的流体行就是待删批次，且其后没有更新的投放
+    ps.particle_num[None] = first_pid
+    ps.fluid_particle_num = int(ps.fluid_particle_num) - n_removed
+    sync_particle_data()
+```
+
+- 不需要 `_next_pid`：`add_particles` 用 `first = particle_num` 取号，截断后号段会被复用。复用是安全的，前提是 §4.3 的 `discard_particle_ids` 把所有按 id 的状态清干净（solutions/ready/cell/fluid_type/fuel/fire）。这一点必须写进注释。
+- 固体批次同理：静止行在尾部时 `particle_num = first_static_pid`，`_static_count -= k`。
+
+**CPU（回退后端）**
+
+- 截断保留粒子的当前位置必须走"快照→position0→reset→回写速度"（与 `add_particles:800-833` 同一机制），否则 `fm.reset()` 会把保留粒子拉回上一次投放时的 `position0`。步骤：
+  1. 快照 `pos/vel[0:n]`；
+  2. `pos0[:n] = pos[:n]`；
+  3. `setNumActiveParticles0(n)`；`fm.reset()`；
+  4. `vel[:n] = vel_snapshot`；
+  5. `performNeighborhoodSearch()`；`sync_particle_data()`。
+
+### 4.5 不可回退项（必须在 UI 文案里说清）
+
+- rm 内已执行的化学计量（被撤销批次从未参与化学 → 无此项）；
+- 已登记的物质组分/SELECTED_OUTPUT 列（`_ensure_substance_components` 的副作用，保留无害）；
+- 若门槛被绕过（未来放宽），已溶解固体、已逸出气体、已燃烧燃料均不可追回。
+
+### 4.6 UI
+
+- 快捷键 `Ctrl+Z`（仅 `EMPTY`/`STOPPED` 且门槛满足时生效）；
+- 左侧控制区新增"撤销上一次投放"按钮，与"重置"分开；
+- 投放时状态栏回显：`已投放 · 第 N 次 · 可撤销`；任一帧推进后改为 `已投放 · 第 N 次 · 已推进，不可撤销`。
+
+### 4.7 验收（A1/A2）
+
+| 编号 | 断言 |
+|---|---|
+| A1 | 投放 8 粒子 → 撤销 → 粒子数、solutions 行、frame、accumulated_chem_dt 均回到投放前；再投放的 id 与撤销前一致（Taichi 允许 id 复用） |
+| A2 | 撤销后其余粒子的 solutions/cell_ids **逐位不变**（numpy `array_equal`）；固/气批次的 remaining 逐位恢复 |
+
+---
+
+## 5. P0-2 删除特定单元：设计
+
+### 5.1 先补可观测性（删除的前置条件）
+
+当前界面**看不出"哪个粒子属于哪次投放、哪个化学单元"**。先做两件事：
+
+1. **投放记录页签**（监控页新增 `QTableWidget`，数据源 = §4.2 台账）：列 = 序号 / 帧 / 类型 / 物质 / 数量(mol) / 粒子数 / 状态（可撤销 / 已推进 / 已移除）/ 操作。
+2. **选中联动**：选中一行 → 3D 视图高亮该批粒子 + 其所属化学单元（按 cell 给网格描边或提高该 cell 粒子的亮度）。实现放在 `opengl_widget`，输入是 `(pids, cells)`，不引入新的渲染通道。
+
+> 没有这两步就做删除，等于让用户"闭眼删"。
+
+### 5.2 删除语义按相态
+
+| 相态 | 物理动作 | 化学动作 | 不可追回 |
+|---|---|---|---|
+| 液体 | 删除该批 pid 对应粒子 | `discard_particle_ids` | 无（该批粒子已参与过的 RunCells 结果留在其他粒子的聚合里，属共享状态） |
+| 固体 | 删除 static 颗粒（Taichi） | 扣回该批 `remaining`（inventory + kinetics + pending 标记） | 已溶解摩尔数 |
+| 气体 | 删除 bubble 记录 | 扣回 bubble `remaining_components` 对应 cell 库存 | 已逸出/已反应摩尔数 |
+| 点火 | — | — | 整体不可移除（只能重置） |
+
+删除报告必须回报三行数：`移除粒子数 / 移除剩余摩尔数 / 不可追回摩尔数`。
+
+### 5.3 任意删除的实现（重建 + 重映射）
+
+CPU 的 id=行号、Taichi 的 pid=行号分配都决定了**不能在数组中间直接删行**。v1 用"重建 + 重映射"：
+
+```
+remove_placement(placement_id):
+  1. 收集存活集合：所有未移除批次的 (位置, 类型, 流体/静止)
+  2. mesh.clear_all()
+  3. 按原顺序重新 add_particles / add_static_particles
+     → 得到 old_pid → new_pid 双射
+  4. coupled_sim.remap_particle_ids(mapping)   # solutions/ready/cell/fluid_type/fuel/fire 全部换行
+  5. worker._solid_batches 的 ids/pos_by_pid/vel_by_pid 同步换键
+  6. 标记该批次 removed；重发渲染数据
+```
+
+- 代价 O(N)，一次点击一次；20000 粒子量级可接受。
+- **必须显式重映射**（D3）：漏掉任何一个按 id 索引的数组都会张冠李戴。建议实现完加一个 `_assert_id_consistency()`（行数 == max_id+1、ready 与 solutions 行数一致、fire 容量足够）。
+- Taichi 若未来要省这次重建，可在 `particle_system.py` 加一个 compaction kernel（保留 pid、把存活行前移），但那是优化，不是 v1 必需。
+- 固体重建需要把每批的 `boundary_radius` 存进台账（当前 `_solid_batches` 没存，`gui:1364-1367` 用完即丢）——这是实现前必须补的数据。
+
+### 5.4 验收
+
+| 编号 | 断言 |
+|---|---|
+| A2-a | 删除中间某批液体：其余粒子 id 全换但 solutions/cell_ids 跟随重映射正确（按物质浓度抽查逐位相等） |
+| A2-b | 删除固体：只剩该批 remaining=0 的项被清；其他批次 remaining 逐位不变 |
+| A2-c | 删除气体：气泡数、cell 气相库存按 remaining 精确扣减；已逸出部分出现在"不可追回"报告里 |
+| A5 | 删除后台账、inventory 表、3D 视图三者一致 |
+
+### 5.5 工作量
+
+| 项 | 人日 |
+|---|---|
+| 台账 + 投放记录页签 + 选中高亮 | 1.5–2 |
+| `discard_particle_ids` / `remove_solid_batch` / `remove_gas_cells` | 1 |
+| 重建 + 重映射（两后端） | 2–3 |
+| 测试 | 1 |
+| 合计 | **5–7**（其中"删除任意批次"占大头，可先交付"删除最后一批 + 移除剩余物"） |
+
+---
+
+## 6. P1 设计：文档与代码契约治理
+
+### 6.1 三条硬规则
+
+1. 每篇 `.md` 头部必须有：`> 状态：current（对齐代码 2026-12-XX, HEAD xxxxxxx）` 或 `> 状态：superseded by <file>`。
+2. **参数只写变量名，不抄数字**（如"见 `config.py:SSFR_BLUR_SIGMA`"）。抄数字必漂移，这是 SSFR 四篇互相矛盾的根因。
+3. 任何"已修复"结论必须附一条**可执行**的复核命令与期望输出，否则按"未修复"处理。
+
+### 6.2 目录收口
+
+- 新建 `docs/INDEX.md`：12 篇 root md 逐篇标注状态、对齐日期、负责人。
+- 6 篇过程叙述（`GUI_FLASH_FIX_SUMMARY`、`SSFR_OPTIMIZATION_APPLIED`、`SSFR_RENDERER_FIX`、`SSFR_THICKNESS_UPGRADE_SUMMARY`、`SSFR_BILATERAL_OPTIMIZATION_SUMMARY`、`DEPTH_TEXTURE_SAVE_GUIDE`）合并进 `CHANGELOG.md`，原文移入 `docs/archive/`。
+- 4 篇 SSFR 合成一篇 `docs/SSFR_PARAMS.md`，参数用表格引用 `config.py` 变量名。
+- `HANDOVER_2026-11-14.md` 头部加"历史档案"声明，不再当现状说明书。
+
+### 6.3 十二条逐条处置
+
+| # | 处置 |
+|---|---|
+| 1 | 4 篇 SSFR 合并；参数改为引用 `config.py` |
+| 2 | 以代码为准重写"MRT/独立 Pass"描述（先读代码再下结论，不要选一篇抄） |
+| 3 | 删除"奇数次滤波"修复叙述（分支不可达），或把 `SSFR_FILTER_INTERVALS` 改成奇数并给出实测收益——二选一 |
+| 4 | 文档改 `_save_depth_texture(name)` |
+| 5 | 修代码：`scenario_combo.addItem(name, key)` + `findData(key)`；或删文档中的 `--scene` 宣传 |
+| 6 | 文档改为"默认 8、可调 1–20000、容量不足硬失败" |
+| 7 | 补 `requirements-dev.txt` + `pytest.ini`（§7.2），把"296 collected"写进 README 验证段 |
+| 8 | 文档删除"无 git"历史；补"工作树必须干净才能重构"的纪律 |
+| 9 | 文档标注该竞态已修，并写明"所有权移交 worker，不得改回直接调用" |
+| 10 | 改 `phreeqc_config.py:1017` 文案为 `find_phreeqc_database()` 的实际结果；`phreeqc_merged.dat` 是运行时真源、`phreeqc.dat` 是骨架/测试基线（见 §6.4） |
+| 11 | 删除对 `prompt.txt` / `test_ssfr_fix.py` / `test_gui_fix.py` 的引用；`.old/` 引用保留但标注"归档，不参与构建" |
+| 12 | README_en 改"CPython 3.12 x64 wheel；其他平台自行编译或设 `DEFAULT_NTHREADS=1`"；moderngl/taichi/phreeqcrm 标注为硬依赖 |
+
+### 6.4 数据库单一真源（收口方案）
+
+现状是正确的，只剩文案脏：
+
+- `find_phreeqc_database()`（`phreeqc_config.py:205-217`）：`phreeqc_merged.dat` → `phreeqc.dat`（error 日志）→ 系统路径（error 日志）。**保留**。
+- `utils.py:34-46`：`DATABASE_PATHS` 已改为从 `phreeqc_config` 派生。**保留**（第三个真源已消除）。
+- 需要改的只有：`phreeqc_config.py:1017` 的错误文案；`utils.py` 上方可能残留的"双真相"注释（`:33-38` 已写修复说明，核对后保留一段即可）。
+- 测试侧：所有测试必须经 `find_phreeqc_database()` 取库，禁止硬写 `phreeqc.dat`（否则又回到"运行时 merged、pytest 骨架"的双源）。
+
+### 6.5 工作量
+
+文档收口 1.5–2 人日；数据库文案 0.5 人日。
+
+---
+
+## 7. P2 设计：工程基座
+
+### 7.1 并发策略收口
+
+- 删除 `_physics_lock`、`_physics_thread`、`_physics_running`、`_physics_result_ready`、`_physics_budget_ms`（`mesh_system.py:322-327`，全部零引用）。
+- 在 `MeshSystem` 与 `SimulationWorker` 类注释各写一句：**"并发策略 = 所有权移交 worker 线程，不使用锁"**。
+- 禁止后人"照锁加 acquire"：加锁会让 worker 内的 `add_particles` 阻塞主线程 `paintGL`，与现有模型互斥。
+
+### 7.2 测试可执行化
+
+1. 新增 `pytest.ini`：
+
+```ini
+[pytest]
+testpaths = .
+norecursedirs = .venv .old SPlisHSPlasH __pycache__ modular_mesh_system/core/sph_taichi/__pycache__
+addopts = -q
+```
+
+这一步把当前的 `1 collection error` 消掉（错误来自 vendored 的 `SPlisHSPlasH/extern/pybind/tests`，不是本项目代码）。
+
+2. 新增 `requirements-dev.txt`：`pytest>=8`、`pytest-timeout`。
+3. `scripts/verify.ps1`（或 Makefile）三件套：
+   - 导入自检（`python -c "import coupled_chemistry_physics_gui"`）；
+   - `python -m pytest`（期望 296 收集、0 error）；
+   - 60 帧 headless 冒烟（无 GUI，stub mesh）。
+4. 两个红测试（空单元 `0.0` vs `-1.0` 哨兵）先定契约再改断言——评审说得对，"不要为了变绿改断言"。
+
+### 7.3 输出目录与日志（当前最脏的一处）
+
+实证：`chemical_warnings.log` 已 **151.5 MiB**（本仓库根），`coupled_simulation.chem.txt` 7 KB、`coupled_simulation.log.txt` 0 B。`phreeqc_config.py:83` 的 `FileHandler("chemical_warnings.log")` 用相对路径，随 cwd 漂移，且无轮转。
+
+方案：
+
+- 新增单一配置 `output_dir`：默认 `%LOCALAPPDATA%\PhreeGUI\`，环境变量 `PHREEGUI_OUTPUT_DIR` 覆盖；
+- 所有输出从它派生：`SetFilePrefix(str(output_dir / "coupled_simulation"))`、日志、`DEPTH_SAVE_PATH`；
+- 日志改 `RotatingFileHandler(maxBytes=32*1024*1024, backupCount=3)`；
+- 删除所有 `chdir`；仓库根不再产生运行时文件（现有 3 个文件加进 `.gitignore` 并删除）。
+
+### 7.4 死代码
+
+- 删除 `utils.INITIAL_SOLUTIONS`、`utils.assign_initial_solutions()`、`utils.initialize_phreeqcrm()`（生产零调用，仅 `.old/` 引用；`.old/` 不参与构建）。
+- 删除后跑一遍 `pytest` 确认无 import 断裂。
+
+### 7.5 `--scene`
+
+`run_modular_system.py:64-67` 改 `findData(args.scene)`（配合 §6.3 第 5 条的 `userData=key`），或从文档删除该参数。二选一，不要保留"静默失效"。
+
+### 7.6 工作量
+
+| 项 | 人日 |
+|---|---|
+| pytest.ini + requirements-dev + verify 脚本 | 0.5 |
+| 输出目录 + 日志轮转 + 清仓库根 | 1 |
+| 死代码/假锁/--scene | 0.5 |
+| CI（可选） | 0.5 |
+| 合计 | **2–3** |
+
+---
+
+## 8. 拆分 5325 行主程序：可行性评估
+
+### 8.1 量化现状
+
+| 块 | 行范围 | 行数 | 备注 |
+|---|---|---|---|
+| 模块头/工具 | 1–330 | 330 | `_force_utf8_streams`、`ChemicalScenario`、`ChemistryVisualizationWidget`（150–330，181 行） |
+| `SimulationWorker` | 331–2437 | **2107** | 63 个方法；19 处 `main_window` 引用（2 处取 `rm`、11 处直接取 `mesh_system`、其余为 `hasattr`/`None` 检查） |
+| `MolaritySpinBox` | 2438–2449 | 12 | 可随面板走 |
+| `CoupledSimulationMainWindow` | 2450–5289 | **2840** | 71 个方法 |
+| ├ 物质库 dock | 2709–2936 | 228 | 纯 UI + 信号 |
+| ├ 左侧面板（控制/场景/化学/监控） | 2937–3955 | **1019** | `create_control_tab` 289、`create_monitoring_tab` 203、化学页 224、物质处理 96 |
+| ├ 右侧面板 | 3990–4494 | 505 | 其中 `QOpenGLWrapper` 4009–4472 = **464 行** |
+| ├ 线程装配 | 4537–4659 | 123 | 信号连接表，天然适合做 composition root |
+| └ 槽函数 | 4660–5289 | 630 | 运行控制/场景/数据槽 |
+| `main()` | 5290–5325 | 36 | 可移到 `app.py` |
+
+对比：`coupled_simulation.py` 4632 行、`opengl_renderer.py` 1898 行、`phreeqc_config.py` 1045 行、`mesh_system.py` 936、`taichi_mesh_system.py` 875。
+
+### 8.2 依赖审计（决定拆分顺序）
+
+1. **`QOpenGLWrapper`（464 行）已具备无痛提取条件**：
+   - 构造函数只吃 `renderer, mesh_system`（`gui:4016`）；
+   - 只定义 3 个信号：`particles_requested`、`substance_requested`、`substance_key_changed`；
+   - 类内无 `main_window`、无 `parent().parent()`；只用模块级 `np/math/CONFIG/substances/logger`，全部可随文件迁移。
+2. **`SimulationWorker`（2107 行）只差一层依赖注入**：
+   - 19 处 `main_window` 引用全部是 `mesh_system` 与 `rm`（`:465,491,516-517,554,596,600,621,1105,1266,1568,1720,1940,2098`）；
+   - 主窗口创建顺序已保证注入可行：`init_ui()` 建 `mesh_system`（`:4005`）→ `initialize_chemistry_system()` 建 `rm`（`:4512`）→ `setup_simulation_thread()`（`:4537`）；
+   - 构造改 `SimulationWorker(mesh_system=..., rm=...)`，内部 `self.main_window` 全删；`test_gui_worker_settings.py` 通过 `gui.SimulationWorker` 引用，主模块保留一行 re-export 即可不破测试。
+3. **面板**：各 `create_*` 方法只依赖 `self` 上的控件引用与信号，可用"builder 函数收 `window` 参数"或独立 `QWidget` 子类，逐步迁出；`MolaritySpinBox` 随之。
+4. **主窗口剩下的核心**：`__init__` 装配、`setup_simulation_thread` 信号表、约 630 行槽函数（数据→UI 的胶水）。这 ~800 行留作 composition root 是合理的。
+
+### 8.3 分阶段方案
+
+> 前置 Phase 0：**先提交/建分支**（当前 91 项未提交），加 `pytest.ini` 与冒烟脚本，记录"改动前基线"。没有基线就不拆。
+
+| 阶段 | 产物 | 主文件行数 | 验证 | 风险 |
+|---|---|---|---|---|
+| **P1 重置先行** | §3 的 `reset_all`/`clear_all`/状态机，**原地改**（不拆） | ~5350 | A3/A4/A5 + 手动冒烟 | 低；先修 P0 再做结构，避免拆完又改 |
+| **P2 提取 wrapper** | `gui/opengl_widget.py`（464 行）；`create_right_panel` 只留 `import` + 实例化 + 连接 | ~4870 | 点击/拖拽/滚轮/选物质/持续生成；3 个信号仍通 | 低；纯移动，无逻辑改动 |
+| **P3 提取 worker** | `gui/simulation_worker.py`（2107 行）；构造注入 `mesh_system`/`rm`；主模块 `from ... import SimulationWorker` re-export | ~2770 | `test_gui_worker_settings.py` 全绿 + 真机启动/点击/暂停/重置 | 中；信号定义与 `moveToThread` 顺序不能动；`main_window` 漏改会在运行期才炸 |
+| **P4 拆面板** | `gui/panels/{substance_dock,control_tab,monitoring_tab,chemistry_tab,right_panel}.py`、`gui/widgets/`（约 1100–1300 行迁出） | **~1500–1700** | 每个页签逐项冒烟；参数联动（浓度滑块/场景切换/晶粒半径） | 中；控件引用多，按"整页签迁移"而非"按方法迁移"降低漏改 |
+| **P5 撤销/移除落地** | 在 P3 之后的 `worker.py` + `coupled_sim` 新增模块里实现（§4/§5） | 不变 | A1/A2 | 中；涉及两后端与 id 重映射 |
+| **P6（可选）** | `coupled_simulation.py` 拆 `chem_field.py` / `phase_inventory.py` / `thermal_glue.py` | — | 化学测试 + 真机 | 高；建议放到最后，非必须 |
+
+**顺序理由**：先修 P0-3（局部、收益最大）→ 提 wrapper（零逻辑风险、验证拆分流程）→ 提 worker（依赖注入已就绪）→ 拆面板（低风险但琐碎）→ 最后做撤销/移除（需要新模块承载）。不要把"拆分"和"功能"混在同一个 PR。
+
+### 8.4 拆分后目录（建议）
+
+```
+gui/
+  __init__.py
+  main_window.py          # CoupledSimulationMainWindow（装配 + 槽）
+  simulation_worker.py    # SimulationWorker
+  opengl_widget.py        # QOpenGLWidget 子类（原 QOpenGLWrapper）
+  panels/
+    substance_dock.py
+    control_tab.py
+    chemistry_tab.py
+    monitoring_tab.py
+    right_panel.py
+  widgets/
+    molarity_spinbox.py
+    concentration_viz.py  # 原 ChemistryVisualizationWidget
+coupled_chemistry_physics_gui.py   # 入口薄壳：main() + re-export（兼容测试/run_modular_system）
+```
+
+### 8.5 拆分纪律（防止拆出回归）
+
+1. **一步一个 PR，纯移动不夹带逻辑改动**；移动后 diff 应只有缩进/import/`self.` 前缀变化。
+2. 每个阶段结束跑：`pytest`、60 帧冒烟、手动五连（启动→点击→暂停→继续→重置→关闭）。
+3. Qt 类迁移时 `Signal` 必须留在类体内；`moveToThread` 之前完成所有 `connect`（现状 `setup_simulation_thread:4537-4659` 的顺序照搬）。
+4. **不要**为了拆分引入 mediator/event bus；现有信号就是总线。
+5. `main_window` 引用替换成注入后，加 `assert self.mesh_system is not None` 之类护栏，让漏改在构造期就炸，而不是运行到点击时才炸。
+
+### 8.6 工作量与收益
+
+| 阶段 | 人日 |
+|---|---|
+| Phase 0 基线 | 0.5 |
+| P2 wrapper | 0.5–1 |
+| P3 worker | 2–3 |
+| P4 面板 | 3–4 |
+| 合计（不含 P1/P5 功能） | **6–8.5** |
+
+收益：主文件 5325 → ~1600 行；worker/wrapper 可单测；P0 修复与后续功能不再在 5000 行文件里"盲改"；代码评审可按模块进行。
+
+---
+
+## 9. 路线图（建议顺序）
+
+| 周 | 内容 | 出口标准 |
+|---|---|---|
+| 第 1 周 | Phase 0 基线 + P0-3 重置（§3） | A3/A4/A5 通过；重置后能正常再投放再跑 |
+| 第 2 周 | P2 wrapper + P3 worker 提取 | 主文件 ≤2800 行；`test_gui_worker_settings` 全绿；真机五连通过 |
+| 第 3 周 | 台账 + 撤销（§4）+ 投放记录页签 | A1/A2 通过；Ctrl+Z 可用 |
+| 第 4 周 | 移除/删除（§5）+ P1 文档收口启动 | A2-a/b/c 通过；`docs/INDEX.md` 上线 |
+| 第 5 周 | P4 面板拆分 + P2 工程基座（§7） | 主文件 ≤1700 行；`pytest.ini` 0 error；日志轮转生效 |
+| 可选 | P6 `coupled_simulation` 拆分 | 化学测试全绿 |
+
+总计约 **20–25 人日**（关键路径是重置 + 任意删除的重映射）。
+
+---
+
+## 10. 需要用户裁决的问题
+
+1. **撤销在"已推进"后的语义**：按本设计严格拒绝（推荐），还是允许"移除剩余物"并明确标注不可逆？（影响 §4 工作量 2 人日）
+2. **CPU 后端的能力上限**：接受"CPU 只支持 LIFO 撤销 + 重建式删除"（推荐），还是 CPU 不提供删除？
+3. **重置是否保留设备配置**：保留加热器/容器/燃烧/火焰/浓度设置，只清"杯中物"（推荐）；还是连设置一起恢复默认？
+4. **重置后相机**：保持当前视角（推荐）还是复位？现有 `reset_camera_view` 独立可用。
+5. **任意删除的 pid 重排**：接受"重建后 pid 全变、内部显式重映射"（推荐，实现简单）；还是要求 pid 永久稳定（需要在 Taichi 侧写 compaction kernel，工作量 +2–3 人日）？
+6. **`phreeqc_merged.dat` 的定位**：确认"运行时唯一真源 = merged；`phreeqc.dat` 仅骨架/测试基线"（推荐），并据此改 `phreeqc_config.py:1017` 文案。
+7. **拆分节奏**：是否接受"先修 P0-3，再拆 wrapper/worker，最后做删除"的排期（推荐）；还是要求先完成全部拆分再修 P0？
+8. **环境写入**：`output_dir` 默认放 `%LOCALAPPDATA%\PhreeGUI`（推荐）还是放项目内 `output/`？
+
+---
+
+## 11. 附录
+
+### A. 复核命令（PowerShell，全部可在 5 分钟内跑完）
+
+```powershell
+# 1) 三个 P0 的零命中证据
+Get-ChildItem -Recurse -Filter *.py | Where-Object { $_.FullName -notmatch '\\.venv\\|\\.old\\|SPlisHSPlasH' } |
+  Select-String -Pattern 'def undo|remove_particle|delete_particle|worker_reset_requested'   # 期望：无输出
+
+# 2) 重置只清 UI
+Select-String -Path coupled_chemistry_physics_gui.py -Pattern 'def reset_simulation' -Context 0,40
+
+# 3) 死字段
+Select-String -Path modular_mesh_system\core\mesh_system.py -Pattern '_physics_lock|_physics_thread|_physics_result_ready'
+
+# 4) 测试基线
+.\.venv\Scripts\python.exe -m pytest --collect-only -q     # 当前：296 tests collected, 1 error（vendored 路径）
+
+# 5) 工作树
+git status --porcelain | Measure-Object -Line                # 当前：91
+
+# 6) 日志体积
+Get-Item chemical_warnings.log | Select-Object Length        # 当前：158,897,176
+
+# 7) 数据库文案与解析顺序
+Select-String -Path phreeqc_config.py -Pattern 'REPO_MERGED_DATABASE_PATH|唯一真源是仓库根'
+```
+
+### B. 验收测试草案（只描述断言，不落代码）
+
+```python
+# test_reset_worker.py（headless, stub）
+def test_reset_all_clears_and_acks(worker_with_stubs):
+    worker_with_stubs.reset_all()
+    assert worker_with_stubs.is_running is False
+    assert worker_with_stubs._solid_batches == []
+    assert worker_with_stubs.mesh.clear_all_called == 1
+    assert worker_with_stubs.coupled_sim.reset_state_called == 1
+    # 空信号 + ack 的发射顺序
+    assert worker_with_stubs.emissions[-1][0] == "reset_completed"
+
+def test_reset_all_tolerates_missing_coupled_sim(worker_without_sim):
+    worker_without_sim.coupled_sim = None
+    worker_without_sim.reset_all()          # 不得抛异常
+    assert worker_without_sim.emissions[-1][0] == "reset_completed"
+
+def test_ui_ignores_stale_frames_before_ack(window):
+    window._on_particles_updated(np.ones((8, 3)))   # 模拟重置前旧帧
+    window._on_reset_completed(True, "")
+    assert window.particle_label.text() == "0"
+    assert window.opengl_renderer.particle_count == 0
+
+# conftest 里提供 pytest.mark.slow 的真机集成用例（taichi + rm）
+def test_reset_returns_to_initial_background(fresh_sim):
+    fresh_sim.add_particles(np.zeros((8, 3)) + 0.01, fluid_type=1)
+    for _ in range(5):
+        fresh_sim.step()
+    fresh_sim.reset()
+    assert fresh_sim.particle_count() == 0
+    assert fresh_sim.frame == 0
+    assert fresh_sim.accumulated_chem_dt == 0.0
+    assert fresh_sim._particle_solutions is None
+    fresh_sim.step()                        # 不得复活旧粒子
+    assert fresh_sim.particle_count() == 0
+```
+
+### C. 关键行号索引（当前工作树）
+
+| 主题 | 位置 |
+|---|---|
+| Worker 类 | `coupled_chemistry_physics_gui.py:331-2437` |
+| 投放槽 | `:1095`（流体）、`:1252`（物质） |
+| 固体批次台账雏形 | `:1390-1413` |
+| 重置按钮 | `:3036` |
+| 库存表 | `:3581-3584` |
+| 嵌套 wrapper | `:4009-4472`（实例化 `:4478`） |
+| 线程装配 | `:4537-4659` |
+| 主窗口按钮逻辑 | `:4791`（开始）、`:4810`（暂停）、`:4817`（停止）、`:4841`（重置） |
+| 粒子渲染回调 | `:5140` |
+| ChemField 清空 | `coupled_simulation.py:211` |
+| 状态清单 | `coupled_simulation.py:292-509` |
+| 化学时钟 | `coupled_simulation.py:1626` |
+| 相块清空常量 | `coupled_simulation.py:63`、`:1778-1870` |
+| 背景平衡初始化 | `coupled_simulation.py:2147` |
+| `initialize()` | `coupled_simulation.py:2263` |
+| `step()` | `coupled_simulation.py:4388` |
+| 化学步时间口径 | `coupled_simulation.py:3656` |
+| 假锁/死字段 | `mesh_system.py:322-327` |
+| CPU 加粒子快照 | `mesh_system.py:800-843` |
+| CPU 静硬失败 | `mesh_system.py:886-897` |
+| Taichi 墙计数 | `taichi_mesh_system.py:271` |
+| Taichi 同步/导出 | `taichi_mesh_system.py:732-815` |
+| Renderer 空处理 | `opengl_renderer.py:909-923` |
+| 数据库解析 | `phreeqc_config.py:205-217` |
+| 数据库错误文案（待改） | `phreeqc_config.py:1017` |
+| `--scene` | `run_modular_system.py:64-67` |
+
+### D. 值得保留的做法（重构时不要丢）
+
+- D4 硬失败而非静默降级（容量不足直接 raise，`gui:1123-1127`）；
+- "未参与化学的单元置 NaN 而不是 0"（避免把"没算"画成 pH=0）；
+- 身份契约 D3 与 `id≠行号即硬失败` 护栏（`mesh_system.py:562-578`）；
+- 注释承载决策（D1–D9）；
+- GBK 控制台守卫（`_force_utf8_streams`，`gui:49`）；
+- README 敢写"双后端数值不会逐位一致"。
+
+---
+
+**一句话总结**：三个 P0 是同一个"只实现正向、不实现反向"的设计缺口；重置用"worker 原子 reset + 复用 rm + 空相块清相 + ack 后归零 UI"，撤销用"LIFO 截断 + 未推进门槛"，删除用"台账可观测 + 重建重映射"；主程序拆分先从 464 行 wrapper 和注入依赖后的 worker 动手，最后拆面板。所有动作的顺序是：**先修重置 → 再拆结构 → 再做撤销/删除 → 最后收文档**。

@@ -119,6 +119,9 @@ class ParticleSystem:
         self.is_dynamic = ti.field(dtype=int, shape=self.particle_max_num)
         # Stable particle id: follows the particle through the per-step counting sort
         self.pid = ti.field(dtype=int, shape=self.particle_max_num)
+        # 粒子温度（°C），由化学-物理耦合层按化学单元温度写入，
+        # DFSPH 用它算 Boussinesq 浮力。跟随 counting sort 搬行。
+        self.temperature = ti.field(dtype=float, shape=self.particle_max_num)
 
         if self.cfg.get_cfg("simulationMethod") == 4:
             self.dfsph_factor = ti.field(dtype=float, shape=self.particle_max_num)
@@ -138,6 +141,7 @@ class ParticleSystem:
         self.color_buffer = ti.Vector.field(3, dtype=int, shape=self.particle_max_num)
         self.is_dynamic_buffer = ti.field(dtype=int, shape=self.particle_max_num)
         self.pid_buffer = ti.field(dtype=int, shape=self.particle_max_num)
+        self.temperature_buffer = ti.field(dtype=float, shape=self.particle_max_num)
 
         if self.cfg.get_cfg("simulationMethod") == 4:
             self.dfsph_factor_buffer = ti.field(dtype=float, shape=self.particle_max_num)
@@ -243,6 +247,8 @@ class ParticleSystem:
         self.is_dynamic[p] = is_dynamic
         self.color[p] = color
         self.pid[p] = p
+        # 默认环境温度；耦合层随后按化学单元温度覆盖。
+        self.temperature[p] = 25.0
     
     def add_particles(self,
                       object_id: int,
@@ -359,6 +365,7 @@ class ParticleSystem:
             self.material_buffer[new_index] = self.material[I]
             self.color_buffer[new_index] = self.color[I]
             self.is_dynamic_buffer[new_index] = self.is_dynamic[I]
+            self.temperature_buffer[new_index] = self.temperature[I]
 
             if ti.static(self.simulation_method == 4):
                 self.dfsph_factor_buffer[new_index] = self.dfsph_factor[I]
@@ -379,6 +386,7 @@ class ParticleSystem:
             self.material[I] = self.material_buffer[I]
             self.color[I] = self.color_buffer[I]
             self.is_dynamic[I] = self.is_dynamic_buffer[I]
+            self.temperature[I] = self.temperature_buffer[I]
 
             if ti.static(self.simulation_method == 4):
                 self.dfsph_factor[I] = self.dfsph_factor_buffer[I]

@@ -22,7 +22,7 @@
 log_k。凡 log_k 不是数据库原值者，capability 一律记 SOLUBILITY，UI 显示
 "近似（换算值）"——不许把近似当精确。
 """
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import functools
 import re
 from typing import Dict, List, Optional, Tuple
@@ -35,11 +35,13 @@ import reaction_kinetics as kinetics
 PHASE_SOLID = "solid"
 PHASE_LIQUID = "liquid"
 PHASE_GAS = "gas"
+PHASE_TOOL = "tool"
 
 PHASE_NAMES = {
     PHASE_SOLID: "固体",
     PHASE_LIQUID: "液体",
     PHASE_GAS: "气体",
+    PHASE_TOOL: "工具",
 }
 
 # 能力标记：UI 必须按这四种显示，不许静默降级
@@ -202,7 +204,12 @@ SOLID_SUBSTANCES: Tuple[Substance, ...] = (
               phase_name="KMnO4",
               phase_reaction="KMnO4 = K+ + MnO4-", log_k=-0.79,
               note="20℃溶解度 6.4 g/100mL≈0.40 M；log_k 由 Ksp 换算；"
-                   "MnO₄⁻ 为合并库新增 Mn(+7) 氧化态，氧化性由 pe 决定"),
+                   "MnO₄⁻ 为合并库新增 Mn(+7) 氧化态，氧化性由 pe 决定；"
+                   ">200℃ 热分解生成 MnO₂/O₂（见 phase_transitions）"),
+    Substance("mno2_s", "二氧化锰", "MnO₂", PHASE_SOLID, 86.94,
+              phase_name="Pyrolusite",
+              note="phreeqc.dat 自带 Pyrolusite 相；既是高锰酸钾热分解产物，"
+                   "也是双氧水分解的催化剂（催化效力见 phase_transitions）"),
     Substance("i2_s", "碘单质", "I₂", PHASE_SOLID, 253.81,
               capability=CAP_SOLUBILITY,
               phase_name="I2",
@@ -212,6 +219,23 @@ SOLID_SUBSTANCES: Tuple[Substance, ...] = (
               capability=CAP_SOLUBILITY,
               phase_name="C",
               note="合并库石墨相（log_k=-34.97，近似）；常温水中几乎惰性"),
+    # 蔗糖/淀粉：合并库新增的拟元素整分子相（同 Ethanol/Peroxide 先例）。
+    # 溶解度是实测出来的：10 mol 糖投进 1 kgw 水，PHREEQC 给出
+    # m_Sucrose=5.888 mol/kgw、余 4.112 mol 不溶（phreeqc.exe 实测）。
+    Substance("sucrose_s", "蔗糖（白糖/冰糖）", "C₁₂H₂₂O₁₁", PHASE_SOLID, 342.30,
+              capability=CAP_SOLUBILITY,
+              phase_name="Sucrose",
+              note="合并库 Sucrose 拟元素（整分子投放，不偶联氧化还原）；"
+                   "log_k=0.77 由实测饱和溶解度 5.89 mol/kgw 换算（γ=1 近似，"
+                   "浓糖水 a_w≈0.73 明显偏离 1）；非电解质，溶解不改 pH；"
+                   "与 KNO3 混配即硝糖，燃烧见 combustion.FUELS"),
+    Substance("starch_s", "淀粉（面粉/米浆）", "C₆H₁₀O₅", PHASE_SOLID, 162.14,
+              capability=CAP_SOLUBILITY,
+              phase_name="Starch",
+              note="合并库 Starch 拟元素，按单体 C6H10O5 计量；log_k=-3.0 = "
+                   "实测单体溶解度 1.0e-3 mol/kgw（γ=1 近似），冷水里几乎全是固体；"
+                   "60~80 ℃ 糊化只是吸水膨胀，本模型不建这层温度依赖；"
+                   "遇 I2(aq) 显蓝色（见 substances.COLOUR_REACTIONS）"),
 )
 
 
@@ -256,11 +280,11 @@ LIQUID_SUBSTANCES: Tuple[Substance, ...] = (
                    "可调到 2 mol/L（浓醋酸）"),
     Substance("ethanol_liq", "酒精（乙醇）", "C₂H₅OH", PHASE_LIQUID, 46.07,
               fluid_type=15,
-              note="合并库 Ethanol 拟元素，作惰性溶质；不建模燃烧/氧化"),
+              note="合并库 Ethanol 拟元素；建模挥发（Antoine），不建模氧化"),
     Substance("h2o2_liq", "双氧水", "H₂O₂", PHASE_LIQUID, 34.01,
               fluid_type=16,
-              note="合并库 Peroxide 拟元素，按惰性溶质投放；"
-                   "不建模分解与氧化还原（数据库无 H₂O₂ 反应热力学）"),
+              note="合并库 Peroxide 拟元素；KMnO₄/MnO₂ 催化分解为 O₂ 与水"
+                   "（一级动力学，见 phase_transitions）"),
 )
 
 
@@ -296,11 +320,31 @@ GAS_SUBSTANCES: Tuple[Substance, ...] = (
               gas_components=(("SO2(g)", 1.0),),
               note="合并库新增 SO2(g) 相；溶于水生成亚硫酸。"
                    "log_k 由 Henry 常数 KH≈1.23 mol/(L·atm) 换算（近似）"),
+    Substance("cl2_g", "氯气", "Cl₂", PHASE_GAS, 70.90,
+              capability=CAP_SOLUBILITY,
+              gas_components=(("Cl2(g)", 1.0),),
+              note="合并库新增 Cl(0) 主组分与 Cl2(g) 相；"
+                   "KH=10^-1.02=0.0955 mol/(L·atm)（实测与 Sander 汇编一致）"),
+)
+
+
+# ----------------------------------------------------------------------
+# 工具：不是化学物质，不参与任何库存/化学计量
+# ----------------------------------------------------------------------
+# "点火"出现在物质列表里是因为用户就是想在同一处选它：选中后左键点烧杯，
+# 在那一点打一个火花（明火），半径内的可燃物直接着火，不看温度场。
+# 摩尔质量填 1.0 只是为了让"克↔摩尔"的换算框不出 NaN —— 工具没有质量概念，
+# 点击时投多少"摩尔"都不改变火花，只有"火花半径"起作用（见火焰蔓延面板）。
+TOOL_SUBSTANCES: Tuple[Substance, ...] = (
+    Substance("spark", "点火（火花）", "⚡", PHASE_TOOL, 1.0,
+              note="选中后左键点击烧杯内任意位置：明火点燃该处可燃物"
+                   "（乙醇、木炭、硫、氢气…），随后按火焰蔓延面板设定的"
+                   "延烧速度向周边蔓延。不消耗任何物质。"),
 )
 
 
 ALL_SUBSTANCES: Tuple[Substance, ...] = (
-    SOLID_SUBSTANCES + LIQUID_SUBSTANCES + GAS_SUBSTANCES)
+    SOLID_SUBSTANCES + LIQUID_SUBSTANCES + GAS_SUBSTANCES + TOOL_SUBSTANCES)
 
 _BY_KEY: Dict[str, Substance] = {s.key: s for s in ALL_SUBSTANCES}
 
@@ -375,11 +419,19 @@ def solid_substance_for_phase(phase_name: str) -> Optional[Substance]:
     return None
 
 
+# 物质库回填的液体元素总量覆盖（fluid_type -> {组分名: mol/L}）。
+# 仅承载 YAML 显式声明的增量；内置行仍是单一真相源。由
+# docs/load_substance_library.py --apply 写入，new_liquid_compositions()
+# 在本表行上叠加生效，未出现的 fluid_type/组分保持内置值。
+LIQUID_COMPOSITION_OVERRIDES: Dict[int, Dict[str, float]] = {}
+
+
 def new_liquid_compositions() -> Dict[int, Dict[str, float]]:
     """本次新增液体（fluid_type>=8）的元素总量表。
 
     keys 为 PHREEQC 组分名（H/O/Charge/...）。数值口径与
     phreeqc_config.WATER_COMPOSITIONS 完全一致：元素总量 mol/L。
+    末尾叠加 LIQUID_COMPOSITION_OVERRIDES（物质库回填的增量）。
     """
     # 基线：中性水 H=110.68 / O=55.35（含 5.0e-3 mol/L 溶解氧，见
     # phreeqc_config.NEUTRAL_WATER_COMPOSITION 的实测注记）。
@@ -394,7 +446,7 @@ def new_liquid_compositions() -> Dict[int, Dict[str, float]]:
         d.update(kw)
         return d
 
-    return {
+    rows = {
         # 8 食盐水 0.1 mol/L
         8: base(Na=0.1, Cl=0.1),
         # 9 硫酸铜溶液 0.1 mol/L（O 加上 SO4 的 4×0.1）
@@ -414,6 +466,9 @@ def new_liquid_compositions() -> Dict[int, Dict[str, float]]:
         # 16 双氧水 0.1 mol/L（Peroxide 拟元素，gfw 34.015）
         16: base(Peroxide=0.1),
     }
+    for ft, totals in LIQUID_COMPOSITION_OVERRIDES.items():
+        rows.setdefault(ft, {}).update(totals)
+    return rows
 
 
 # ----------------------------------------------------------------------
@@ -431,6 +486,10 @@ class DissolutionKinetics:
     kd_m_s: float = 1.0e-5
     rate_constant_mol_m2_s: float = 0.0
     density_kg_m3: float = 2200.0
+    # 溶解/析出速率活化能 J/mol：>0 时速率随实时单元温度按 Arrhenius 缩放
+    # （相对 25 ℃）。0 = 速率常数与温度无关（与旧行为逐位相同）。calcite_pwp
+    # 的 k 已含 k(TK)，应保持 0，避免重复计温度。参见 reaction_kinetics。
+    arrhenius_ea_j_mol: float = 0.0
     note: str = ""
 
 
@@ -517,13 +576,64 @@ SOLID_KINETICS: Dict[str, DissolutionKinetics] = {
     "kmno4_s": DissolutionKinetics(
         kinetics.RATE_MASS_TRANSFER, 0.40, 1.3e-5, density_kg_m3=2703,
         note="20℃溶解度约 0.40 M，传质控制"),
+    "mno2_s": DissolutionKinetics(
+        kinetics.RATE_TST, rate_constant_mol_m2_s=1.0e-9, density_kg_m3=5170,
+        note="Pyrolusite 极难溶；主要用途是热分解产物与 H2O2 分解催化剂"),
     "i2_s": DissolutionKinetics(
         kinetics.RATE_MASS_TRANSFER, 1.34e-3, 1.0e-5, density_kg_m3=4930,
         note="溶解度约 1.34e-3 mol/L，传质控制"),
     "c_s": DissolutionKinetics(
         kinetics.RATE_TST, rate_constant_mol_m2_s=1.0e-12, density_kg_m3=2260,
         note="石墨常温几乎惰性，取极小的表面速率"),
+    "sucrose_s": DissolutionKinetics(
+        kinetics.RATE_MASS_TRANSFER, 2.59, 8.0e-6, density_kg_m3=1580,
+        note="饱和糖水 67 w/w%、密度 1.327 g/mL → 2.59 mol/L（相那边按 "
+             "5.89 mol/kgw 记，两者口径不同）；分子扩散慢于离子，kd 取盐类"
+             "同量级偏小"),
+    "starch_s": DissolutionKinetics(
+        kinetics.RATE_MASS_TRANSFER, 1.0e-3, 5.0e-6, density_kg_m3=1500,
+        note="实测饱和 m_Starch=1.0e-3 mol/kgw；颗粒表面先水化成凝胶层，"
+             "传质比真溶液慢，kd 取小值"),
 }
+
+# ── 溶解/析出速率的温度活化能（缺口修复：让"热水溶得快"真的发生）──
+# 速率常数本体是 25 ℃ 常数；这里按"控制机制"补一个活化能。生产链路
+# （coupled_simulation）会把实时单元温度传进 reaction_kinetics，速率按
+#   f(T) = exp(-Ea/R · (1/T - 1/298.15))
+# 相对 25 ℃ 缩放。取值是教学尺度的工程近似（UI/日志不得标"实测"）：
+#   · 易溶盐 = 边界层扩散/传质控制，水中离子扩散活化能 ≈15 kJ/mol；
+#   · 难溶矿物 = 表面反应控制，≈30 kJ/mol；
+#   · 金属（酸中腐蚀）= 表面反应，温度敏感更强，≈45 kJ/mol。
+# 保持 0（温度无关）：方解石 PWP 已含 k(TK)，石墨/软锰矿近乎惰性。
+# 想关掉某个物质的温度效应，把它的 arrhenius_ea_j_mol 显式设为 0 即可。
+_EA_DIFFUSION_J_MOL = 15_000.0
+_EA_SURFACE_J_MOL = 30_000.0
+_EA_METAL_CORROSION_J_MOL = 45_000.0
+_METAL_KINETIC_KEYS = {"fe_s", "zn_s", "cu_s", "al_s"}
+_EA_ZERO_KEYS = {"caco3_s", "c_s", "mno2_s"}   # PWP 已含 k(TK) / 近乎惰性
+
+
+def _default_dissolution_ea(key: str, params: "DissolutionKinetics") -> float:
+    """按速率模型给出该固体的默认溶解活化能；显式设过 Ea 的物质不走这里。"""
+    if key in _EA_ZERO_KEYS or params.model == kinetics.RATE_CALCITE_PWP:
+        return 0.0
+    if params.model == kinetics.RATE_MASS_TRANSFER:
+        return _EA_DIFFUSION_J_MOL
+    if params.model == kinetics.RATE_TST:
+        if key in _METAL_KINETIC_KEYS:
+            return _EA_METAL_CORROSION_J_MOL
+        return _EA_SURFACE_J_MOL
+    return 0.0   # inert 等不溶模型不需要温度
+
+
+for _key, _params in list(SOLID_KINETICS.items()):
+    if _params.arrhenius_ea_j_mol:   # 已显式设过 Ea 的不覆盖
+        continue
+    _ea = _default_dissolution_ea(_key, _params)
+    if _ea:
+        SOLID_KINETICS[_key] = replace(
+            _params, arrhenius_ea_j_mol=_ea)
+del _key, _params
 
 
 def solid_kinetics(key: str) -> DissolutionKinetics:
@@ -623,6 +733,14 @@ _DERIVED_FORMULA_OVERRIDES: Dict[str, str] = {
     "cao_s": "Ca(OH)2",
 }
 
+# 拟元素固相例外：蔗糖/淀粉在库里是一个整分子主组分，溶解时进液相的就是
+# "Sucrose"/"Starch" 这一个组分。化学式里的 C/H/O 只是给人看的——按化学式
+# 注入等于把一块糖化成 12 摩尔碳酸，pH 和 C 总量都会错得离谱。
+_PSEUDO_ELEMENT_AQUEOUS: Dict[str, str] = {
+    "sucrose_s": "Sucrose",
+    "starch_s": "Starch",
+}
+
 
 @functools.lru_cache(maxsize=None)
 def aqueous_elements(key: str) -> Dict[str, float]:
@@ -635,6 +753,9 @@ def aqueous_elements(key: str) -> Dict[str, float]:
     substance = substance_by_key(key)
     if substance.phase != PHASE_SOLID:
         raise ValueError(f"{key!r} 不是固相")
+    pseudo = _PSEUDO_ELEMENT_AQUEOUS.get(key)
+    if pseudo:
+        return {pseudo: 1.0}
     formula = _DERIVED_FORMULA_OVERRIDES.get(key, substance.formula)
     elements = formula_elements(formula)
     unknown = set(elements) - {
@@ -654,3 +775,57 @@ def aqueous_elements_for_phase(phase_name: str) -> Dict[str, float]:
     if s is None:
         raise KeyError(f"相名 {phase_name!r} 没有对应物质定义")
     return aqueous_elements(s.key)
+
+
+# ----------------------------------------------------------------------
+# 显色反应：只观察，不改库存
+# ----------------------------------------------------------------------
+@dataclass(frozen=True)
+class ColourReaction:
+    """"这格出现某溶解物种 + 某固相 → 看见某颜色"的观察规则。
+
+    碘遇淀粉变蓝是 I2/I3- 钻进直链淀粉螺旋通道形成的包合物，用量远小于
+    体系里的碘，改不了库存也进不了 PHREEQC。所以它不记账，只报给界面。
+    """
+
+    key: str
+    label: str
+    aq_species: str                   # SELECTED_OUTPUT 里的物种名（m_ 列）；空 = 不看溶液
+    min_molality_mol_kgw: float       # 低于肉眼检出限就不报
+    solid_phase: str = ""             # 该单元必须存在的固相名；空 = 不要求
+    also_solid_phase: str = ""        # 第二个必须共存的固相（固体直接接触）
+    note: str = ""
+
+
+# 表序即优先级，命中一条就停：一格里只会看到一种颜色。
+#
+# 碘的两条"变蓝"规则并存，是因为 PHREEQC 跑平衡：中性含氧水的 pe≈14，
+# 溶解的碘几乎全被氧化成 IO3-/I-，实测 m_I2 = 1.4e-16 mol/kgw（探针
+# _scratch_organsics_e2e 第 6 节），只看 m_I2 的话"碘水滴到淀粉上"永远不会蓝。
+# 而碘晶体紧挨着淀粉时界面液膜确实被 I2 饱和（现实中碘晶体压到粉面上就地发蓝），
+# 所以补一条"两相接触"规则，不走溶液浓度这条道。
+COLOUR_REACTIONS: Tuple[ColourReaction, ...] = (
+    ColourReaction(
+        key="iodine_starch",
+        label="碘遇淀粉变蓝",
+        aq_species="I2",
+        min_molality_mol_kgw=1.0e-5,
+        solid_phase="Starch",
+        note="包合物吸收 610 nm 以上的光；检出限约 1e-5 mol/L，"
+             "比碘水本色灵敏两个量级，所以排在前面"),
+    ColourReaction(
+        key="iodine_starch_contact",
+        label="碘遇淀粉变蓝",
+        aq_species="",
+        min_molality_mol_kgw=0.0,
+        solid_phase="Starch",
+        also_solid_phase="I2",
+        note="碘晶体与淀粉直接接触：界面液膜被 I2 饱和，不依赖整格水里的 m_I2"),
+    ColourReaction(
+        key="iodine_brown",
+        label="碘水呈黄褐",
+        aq_species="I2",
+        min_molality_mol_kgw=1.0e-4,
+        solid_phase="",
+        note="单质碘水的本色（约 1e-4 mol/L 起肉眼可见）"),
+)

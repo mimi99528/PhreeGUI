@@ -109,6 +109,8 @@ class OpenGLRenderer:
         self.gas_count = 0
         self.solid_positions = np.zeros((0, 3), dtype=np.float32)
         self.solid_radii = np.zeros(0, dtype=np.float32)
+        self.solid_flame_rgb = np.zeros((0, 3), dtype=np.float32)
+        self.solid_burning = np.zeros(0, dtype=bool)
         self.gas_positions = np.zeros((0, 3), dtype=np.float32)
         self.gas_radii = np.zeros(0, dtype=np.float32)
 
@@ -659,7 +661,11 @@ class OpenGLRenderer:
             float r2 = dot(p, p);
             if (r2 > 1.0) discard;
             vec3 n = normalize(vec3(p.x, -p.y, sqrt(max(0.0, 1.0 - r2))));
-            if (v_kind < 0.5) {
+            if (v_kind > 1.5) {
+                // 火头烧到的晶粒：自身发光，中心更亮，不吃场景光照
+                float core = 1.0 - r2;
+                frag_color = vec4(min(v_color * (0.85 + 0.9 * core), vec3(1.0)), 1.0);
+            } else if (v_kind < 0.5) {
                 float diffuse = 0.35 + 0.65 * max(dot(n, u_light_dir), 0.0);
                 float spec = pow(max(dot(reflect(-u_light_dir, n), vec3(0.0, 0.0, 1.0)), 0.0), 28.0);
                 frag_color = vec4(v_color * diffuse + vec3(spec * 0.35), 1.0);
@@ -1222,16 +1228,35 @@ class OpenGLRenderer:
         vertex_data[:, 3:] = normals
         return vertex_data
 
-    def update_static_solids(self, positions: np.ndarray, radii: np.ndarray):
-        """保存 worker 传来的可见固体副本；GL 写入留在渲染线程。"""
+    def update_static_solids(self, positions: np.ndarray, radii: np.ndarray,
+                             flame_rgb=None, burning=None):
+        """保存 worker 传来的可见固体副本；GL 写入留在渲染线程。
+
+        flame_rgb/burning 成对给出"这颗晶粒正被火头烧到 + 火焰颜色"，
+        缺省表示本帧没有火（固体按普通灰相绘制）。
+        """
         pos = np.asarray(positions, dtype=np.float32)
         rad = np.asarray(radii, dtype=np.float32)
         if pos.ndim != 2 or pos.shape[1] != 3 or rad.shape != (len(pos),):
             raise ValueError(f"固体数据形状错误: positions={pos.shape}, radii={rad.shape}")
         if not np.isfinite(pos).all() or not np.isfinite(rad).all() or np.any(rad <= 0.0):
             raise ValueError("固体位置或半径含 NaN/Inf/非正数")
+        if flame_rgb is None or burning is None:
+            rgb = np.zeros((len(pos), 3), dtype=np.float32)
+            lit = np.zeros(len(pos), dtype=bool)
+        else:
+            rgb = np.asarray(flame_rgb, dtype=np.float32)
+            lit = np.asarray(burning, dtype=bool)
+            if rgb.shape != (len(pos), 3) or lit.shape != (len(pos),):
+                raise ValueError(
+                    f"火焰数据与固体数量不符: flame_rgb={rgb.shape}, "
+                    f"burning={lit.shape}, 固体 {len(pos)} 颗")
+            if not np.isfinite(rgb).all():
+                raise ValueError("火焰颜色含 NaN/Inf")
         self.solid_positions = pos.copy()
         self.solid_radii = rad.copy()
+        self.solid_flame_rgb = np.clip(rgb, 0.0, 1.0).copy()
+        self.solid_burning = lit.copy()
 
     def update_gas_bubbles(self, positions: np.ndarray, radii: np.ndarray):
         """保存 worker 传来的气泡副本；真正的 GL 写入留在渲染线程。"""
@@ -1259,6 +1284,11 @@ class OpenGLRenderer:
             data[:n_solid, 4] = 0.0
             shade = np.linspace(0.38, 0.52, n_solid, dtype=np.float32)[:, None]
             data[:n_solid, 5:8] = shade
+            # 被火头烧到的晶粒换 kind=2（自发光）并改用火焰色
+            lit = np.flatnonzero(self.solid_burning[:n_solid])
+            if lit.size:
+                data[lit, 4] = 2.0
+                data[lit, 5:8] = self.solid_flame_rgb[:n_solid][lit]
         if n_gas:
             data[n_solid:, 0:3] = self.gas_positions
             data[n_solid:, 3] = self.gas_radii

@@ -1,0 +1,1274 @@
+# =====================================================================
+# PhreeGUI 统一物质库（可扩展）
+# ---------------------------------------------------------------------
+# 用法：复制最底部的 "TEMPLATE" 记录，填 key / name / formula / phase /
+# molar_mass_g，然后按需补 capability 块（dissolution / decomposition /
+# h2o2_catalyst / volatility / sublimation / henry / combustion / liquid_composition /
+# gas_components）。没有的能力整块删掉即可。
+#
+# 校验：  ./.venv/Scripts/python.exe docs/load_substance_library.py
+# 单位约定见 docs/化合物物性审计与物质库设计.md「字段字典」。
+#
+# 本文件是物质库的真相源：游戏启动时（coupled_chemistry_physics_gui.main()）
+# 调 load_substance_library.apply_at_startup() 把它覆盖进 substances /
+# phase_transitions / combustion 三个模块的字典。覆盖是逐字段的——YAML 写了
+# 的用它，没写的保留代码里的现值；校验有任一错误则整套不落地，沿用内置值。
+# 所以 YAML 里凡是写了的数值都必须与实测/文献一致，否则启动会把好数覆盖掉。
+#
+# 温度上限分两层：温度场/火焰/煅烧用真实温度到 2000℃（thermal_model
+# MAX_TEMPERATURE_C），PHREEQC 侧仍截在 300℃（CHEM_MAX_TEMPERATURE_C，
+# 实测该合并库在 350℃ 以上密度/介电拟合失效）。分解温度写到位才有意义。
+#
+# 每个速率块都显式声明它用的温度形式（temperature_model），
+# 加载器据此决定如何随实时单元温度更新速率。
+# =====================================================================
+
+version: 1
+
+# 全局默认：溶解/析出速率的温度活化能缺省值。
+# 0 表示「速率常数与温度无关」（与当前生产链路一致）；
+# 填 >0 的 J/mol 即启用 Arrhenius 修正 k(T)=k25·exp(-Ea/R·(1/T-1/298.15))。
+defaults:
+  dissolution_arrhenius_ea_j_mol: 0.0
+  reference_temperature_k: 298.15
+
+# =====================================================================
+# 气-气化合通道（不是物质性质，所以它不在 substances 下面：一条通道牵着两种气体）
+# ---------------------------------------------------------------------
+# 两种气体在同一格里撞上就变成第三种东西，附带放热与（可选）可见烟。
+# 这一层存在是因为 PHREEQC 跑热力学平衡、燃烧层只认"燃料抢氧"，而
+# NH3+HCl→NH4Cl 既不点火也不耗氧，常温就能走完——模型里必须显式给。
+#
+# 口径：
+#   heat_j_mol：>0 放热、<0 吸热，按配平式做 Hess 得到（每条都写了来源）。
+#   rate_molar_per_s：二级速率常数 k，单位 (mol/L)⁻¹·s⁻¹。浓度用**孔隙气体积**
+#     （mol/L，与 gas_transport 的扩散同一个口径），所以 1 atm 下 c≈0.041 M。
+#     两条通道的实测 k 都是 1e6~1e11 这一档，比扩散快得多：前沿位置由扩散和
+#     温度场决定，不由这个数调出来。写小于 1e4 的值才会让反应变成"等 k"。
+#   min_temp_c：低于这个温度整条通道冻结。H2+Cl2 靠它表达"暗处常温不反应、
+#     明火/热丝一点就炸"；NH3+HCl 取 0（室温立即成烟）。
+#   反应物与气体产物的名字必须是已登记的气体组分名（含 "(g)"），写错了不报错
+#     但永远跑不到——加载器会把这种名字点出来。
+#   smoke_products 是固体气溶胶：当场按"烟"生成，落进固相库存后才是那个相
+#     （Salammoniac 会继续溶解），所以它得是库内相名或有 residue_molar_mass_g。
+#
+# 现象文案：化合通道的 label 与升华的 observation 会在发生的那一帧报给界面
+#   （stats["observations"]）。还有一类"显色"规则（碘遇淀粉变蓝）不改变任何
+#   库存、也进不了 PHREEQC，所以它不在本文件，而在 substances.COLOUR_REACTIONS。
+# =====================================================================
+gas_combinations:
+
+  - key: h2_cl2
+    label: 氢气在氯气中燃烧
+    reactants: [["H2(g)", 1.0], ["Cl2(g)", 1.0]]
+    gas_products: [["HCl(g)", 2.0]]
+    heat_j_mol: 184620.0          # 2×ΔHf(HCl,g) = 2×(−92.31) kJ/mol，NIST
+    rate_molar_per_s: 1.0e6       # 链式反应，引发后一步走完（见上方口径）
+    min_temp_c: 200.0             # 明火/热丝量级；常温暗处混合气可放数天
+    note: 苍白色火焰，瓶口白雾（HCl 遇湿空气成盐酸小液滴）
+
+  - key: nh3_hcl
+    label: 氨与氯化氢生成氯化铵白烟
+    reactants: [["NH3(g)", 1.0], ["HCl(g)", 1.0]]
+    smoke_products: [["Salammoniac", 1.0]]
+    heat_j_mol: 38200.0           # −176.4 −(−45.9) −(−92.31) = −38.2 kJ/mol
+    rate_molar_per_s: 1.0e10      # 实测 (1–4)e-10 cm³·分子⁻¹·s⁻¹ 换算下限
+    min_temp_c: 0.0
+    smoke: true
+    note: 两根玻璃棒靠近即成烟，不用点火；烟带位置由两边的扩散速率决定
+
+substances:
+
+  # ---------------------------------------------------------------
+  # 示例 1：高锰酸钾——固溶 + 自定义相 + 热分解 + H2O2 催化（最完整的一例）
+  # ---------------------------------------------------------------
+  - key: kmno4_s
+    name: 高锰酸钾
+    formula: KMnO₄
+    phase: solid
+    molar_mass_g: 158.03
+    capability: solubility
+    note: 合并库新增 Mn(+7)；>200℃ 热分解；同时是双氧水分解催化剂
+    phreeqc:
+      phase_name: KMnO4
+      phase_reaction: "KMnO4 = K+ + MnO4-"
+      log_k: -0.79                 # 由 20℃ 溶解度 0.40 M 换算（近似）
+      source: merged               # phreeqc.dat | merged | custom
+    dissolution:
+      model: mass_transfer
+      solubility_mol_l: 0.40
+      kd_m_s: 1.3e-5
+      density_kg_m3: 2703
+      temperature_model: arrhenius
+      arrhenius_ea_j_mol: 40000.0   # 新字段：让溶解速率随温度上升（按需）
+    decomposition:
+      label: 高锰酸钾
+      temperature_model: arrhenius
+      activation_j_mol: 120000.0
+      pre_exponential_s: 2.0e12
+      # 分解热 J/mol：>0 放热、<0 吸热（与 phase_transitions.SolidDecomposition
+      # 同口径）。2KMnO4->K2MnO4+MnO2+O2 按 Hess 只有 ≈−12 kJ/mol（微放热），
+      # 且这一步的符号本身在文献里就打架：Hess 给微放热，TGA/DSC 实测普遍报
+      # 240℃ 附近有吸热峰。所以不押大数——曾经按"强氧化剂分解总该放热"的直觉
+      # 写过 80 kJ/mol，等于每 kg 高锰酸钾白送 0.5 MJ 热源（0.58 MJ/kg 的虚假
+      # 放热，足够让整锅温度场跑偏）。ΔHf(K2MnO4) 取 −1178：取 −1150 时这一步
+      # 变成 +2.2 kJ/mol（符号翻），所以这里只标量级，不标四位有效数字。
+      heat_j_mol: 12000.0
+      wet:                         # 单元有水
+        gas: [["O2(g)", 0.75]]
+        solids: [["Pyrolusite", 1.0]]
+        solution_elements: [["K", 1.0], ["O", 1.0], ["H", 1.0]]
+      dry:                         # 单元无水
+        gas: [["O2(g)", 0.5]]
+        solids: [["Pyrolusite", 0.5]]
+        residue: [["K2MnO4", 0.5]]
+    # K2MnO4（锰酸钾）在合并库里没有对应相，只能当惰性残渣计质量与热容；
+    # 不写 g/mol 的话加载器会按 0 计，每摩尔高锰酸钾少算 98.6 g 固相。
+    residue_molar_mass_g:
+      K2MnO4: 197.13
+    # 固体氧化剂供氧账本（oxidizer_ledger）：数字必须与上面 dry 分支的
+    # 0.5 O2 + 0.5 Pyrolusite + 0.5 K2MnO4 同一条配平式，两个口径共用含氧势。
+    oxidizer_oxygen:
+      label: 高锰酸钾供氧
+      o2_per_mol: 0.5
+      residue: [["K2MnO4", 0.5], ["Pyrolusite", 0.5]]
+      contact_rank: 1
+      heat_j_mol: 12000.0
+      note: 2KMnO4->K2MnO4+MnO2+O2；首级焓符号文献冲突，只标量级
+    h2o2_catalyst:
+      potency_l_mol_s: 12.0        # 表观一级速率 += potency·c（按固相量/水量计）
+
+  # ---------------------------------------------------------------
+  # 示例 2：碳酸氢钠——固溶 + 热分解
+  # ---------------------------------------------------------------
+  - key: nahco3_s
+    name: 小苏打（碳酸氢钠）
+    formula: NaHCO₃
+    phase: solid
+    molar_mass_g: 84.01
+    capability: solubility
+    phreeqc:
+      phase_name: Nahcolite
+      phase_reaction: "NaHCO3 = Na+ + HCO3-"
+      log_k: -0.15
+      source: custom
+    dissolution:
+      model: mass_transfer
+      solubility_mol_l: 1.14
+      kd_m_s: 1.0e-5
+      density_kg_m3: 2200
+      temperature_model: arrhenius
+      arrhenius_ea_j_mol: 0.0      # 暂不启用温度修正
+    decomposition:
+      label: 碳酸氢钠
+      temperature_model: arrhenius
+      activation_j_mol: 110000.0
+      pre_exponential_s: 2.0e10
+      # 吸热，故为负。由 ΔHf° 做 Hess：NaHCO3(s)→0.5 Na2CO3(s)+0.5 CO2(g)+0.5 H2O(g)，
+      # ΔHf° NaHCO3 −950.8、Na2CO3 −1130.7、CO2 −393.5、H2O(g) −241.8 kJ/mol
+      # （CRC/Pearson/Lumen 多源一致）→ 每 mol +67.8 kJ。取水汽分支与 vapor_mol 一致。
+      heat_j_mol: -67800.0
+      wet:
+        gas: [["CO2(g)", 0.5]]
+        residue: [["Na2CO3", 0.5]]
+        vapor_mol: 0.5
+      dry:
+        gas: [["CO2(g)", 0.5]]
+        residue: [["Na2CO3", 0.5]]
+        vapor_mol: 0.5
+
+  # ---------------------------------------------------------------
+  # 示例 3：碳酸钙——库内矿物，方解石 PWP 溶解 + 高温煅烧
+  # ---------------------------------------------------------------
+  - key: caco3_s
+    name: 石灰石 / 大理石（碳酸钙）
+    formula: CaCO₃
+    phase: solid
+    molar_mass_g: 100.09
+    capability: exact
+    phreeqc:
+      phase_name: Calcite
+      source: phreeqc.dat
+    dissolution:
+      model: calcite_pwp            # 三通道速率常数 k1/k2/k3（见 reaction_kinetics.calcite_pwp_k）
+      solubility_mol_l: 1.3e-4
+      density_kg_m3: 2710
+      temperature_model: pwp        # 公式内含 TK；生产链路目前传 25℃，待接实时温度
+      arrhenius_ea_j_mol: 0.0
+    decomposition:
+      label: 碳酸钙煅烧
+      temperature_model: arrhenius
+      # Ea≈315 kJ/mol 是细粒方解石煅烧的文献量级，A 调到"800℃ 数十秒烧完、
+      # 常温永不变"，与工业立窑 900℃ 以上才明显分解的常识一致。
+      activation_j_mol: 315000.0
+      pre_exponential_s: 1.0e14
+      # 吸热 +178.3 kJ/mol（Hess：CaO −635.1 + CO2 −393.5 − CaCO3 −1206.9），
+      # 代码口径 >0 放热，故写负值。这就是石灰窑要持续供热的缘故。
+      heat_j_mol: -178300.0
+      wet:
+        gas: [["CO2(g)", 1.0]]
+        # CaO 在本模型按 1:1 记熟石灰（与 cao_s 同一口径），所以是真实可溶固相
+        solids: [["Portlandite", 1.0]]
+      dry:
+        gas: [["CO2(g)", 1.0]]
+        solids: [["Portlandite", 1.0]]
+
+  # ---------------------------------------------------------------
+  # 示例 4：盐酸——液相组成 + HCl 幂律挥发
+  # ---------------------------------------------------------------
+  - key: hcl_liq
+    name: 盐酸
+    formula: HCl
+    phase: liquid
+    molar_mass_g: 36.46
+    fluid_type: 2                   # phreeqc_config.WATER_COMPOSITIONS 键
+    note: 浓盐酸才显著挥发（分压 ∝ 浓度³ 且随温度上升）
+    volatility:
+      gas_name: HCl(g)
+      model: power_law
+      transfer_coeff_per_bar_s: 0.25
+      max_fraction_per_step: 0.5
+      temperature_model: power_law  # P = 1e-4·m³·exp(ΔH/R·(1/298.15-1/T))
+
+  # ---------------------------------------------------------------
+  # 示例 5：乙醇——拟元素液体 + Antoine 挥发 + 燃烧/热解燃料
+  # ---------------------------------------------------------------
+  - key: ethanol_liq
+    name: 酒精（乙醇）
+    formula: C₂H₅OH
+    phase: liquid
+    molar_mass_g: 46.07
+    fluid_type: 15
+    note: Ethanol 拟元素；建模挥发与燃烧，不建模水相氧化
+    pseudo_element:                 # 拟元素声明：主组分名 = Ethanol
+      master_species: Ethanol
+      gfw: 46.068
+    liquid_composition:
+      fluid_type: 15
+      element_totals: {Ethanol: 0.1}
+    volatility:
+      gas_name: Ethanol(g)
+      model: antoine
+      antoine_log10_mmhg: [8.20417, 1642.89, 230.3]   # a, b, c（mmHg, °C）
+      transfer_coeff_per_bar_s: 0.5
+      max_fraction_per_step: 0.5
+      temperature_model: antoine    # p_eq = x·P_sat(T)，Raoult
+    combustion:
+      o2_per_mol: 3.0
+      heat_j_per_mol: 1235000.0
+      ignition_c: 363.0
+      burn_rate_per_s: 0.5
+      temperature_model: ignition_step   # 点火=阶跃(T≥自燃点)；烧速当前为常数
+      gas_products: [["CO2", 2.0]]
+      water_vapor_per_mol: 3.0
+      pyrolysis:
+        threshold_c: 280.0
+        rate_per_s: 0.02
+        products: [["CH4", 1.0]]
+        water_vapor_per_mol: 1.0
+        char_per_mol: 1.0
+        heat_j_per_mol: 0.0
+
+  # ---------------------------------------------------------------
+  # 示例 6：二氧化碳——气体，亨利定律 + van't Hoff 溶解
+  # ---------------------------------------------------------------
+  - key: co2_g
+    name: 二氧化碳
+    formula: CO₂
+    phase: gas
+    molar_mass_g: 44.01
+    gas_components: [["CO2(g)", 1.0]]
+    henry:
+      h298_mol_l_atm: 3.40e-2       # =10^-1.468
+      van_t_hoff_a_k: 2400.0        # H(T)=H298·exp(A·(1/T-1/298.15))，A>0→升温溶解度下降
+      salting_coeff_per_m_cl: 0.08  # 氯盐盐析：log10(H_eff/H) = -k·m_Cl
+      temperature_model: van_t_hoff
+      kinetic_component: true       # 走元素注入溶解路径（见 GAS_KINETIC_COMPONENTS）
+      dissolved_elements: [["C", 1.0], ["O", 2.0]]
+      dissolved_species: CO2
+
+  # ---------------------------------------------------------------
+  # 示例 7：双氧水——拟元素液体，被催化分解（无挥发）
+  # ---------------------------------------------------------------
+  - key: h2o2_liq
+    name: 双氧水
+    formula: H₂O₂
+    phase: liquid
+    molar_mass_g: 34.01
+    fluid_type: 16
+    pseudo_element: {master_species: Peroxide, gfw: 34.015}
+    liquid_composition:
+      fluid_type: 16
+      element_totals: {Peroxide: 0.1}
+    h2o2_self_decomposition:        # 本物质自身分解参数（区别于 h2o2_catalyst）
+      temperature_model: arrhenius
+      intrinsic_activation_j_mol: 80000.0
+      intrinsic_pre_exponential_s: 9.7e7
+      o2_per_mol: 0.5
+      # 2H2O2 -> 2H2O + O2 的 ΔH 是 −98.0 kJ/mol（纯液态口径）。本物质是 0.1 M
+      # 水溶液，按 aq 口径取 −94.6；两者差 3.5%，但写错了就会被当成双氧水的真实放热。
+      heat_j_mol: 94600.0
+      max_rate_s: 8.0
+
+  # ---------------------------------------------------------------
+  # 示例 8：硫化氢——可燃气体，带 LFL/UFL 与燃烧
+  # ---------------------------------------------------------------
+  - key: h2s_g
+    name: 硫化氢
+    formula: H₂S
+    phase: gas
+    molar_mass_g: 34.08
+    gas_components: [["H2S(g)", 1.0]]
+    henry:
+      # 本块写进 HENRY_298_MOL_L_ATM（CO2/O2 的析出表）。H2S 目前没有析出路径，
+      # 数值按 Sander 汇编量级登记（KH≈0.1 mol/(L·atm)），仅作资料与将来接
+      # 挥发/析出时的基准。溶解态 H2S 的挥发要写成 volatility + model: henry。
+      h298_mol_l_atm: 0.10
+      van_t_hoff_a_k: 2100.0
+      temperature_model: van_t_hoff
+    combustion:
+      o2_per_mol: 1.5
+      heat_j_per_mol: 518000.0
+      ignition_c: 260.0
+      burn_rate_per_s: 3.0
+      temperature_model: ignition_step
+      gas_products: [["SO2", 1.0]]
+      water_vapor_per_mol: 1.0
+      lfl_pct: 4.3
+      ufl_pct: 46.0
+
+  # ---------------------------------------------------------------
+  # 示例 9：氯气——合并库新增的 Cl(0) 主组分 + Cl2(g) 相
+  # ---------------------------------------------------------------
+  - key: cl2_g
+    name: 氯气
+    formula: Cl₂
+    phase: gas
+    molar_mass_g: 70.90
+    gas_components: [["Cl2(g)", 1.0]]
+    henry:
+      # 这两个数是 phreeqc_merged.dat 里 Cl2(g) 那一块本身，不是另抄一份：
+      # 实测（phreeqc.exe 3.8.9）气体 PHASES 块写成 "Cl2 = Cl2" 时 -log_k 就是
+      # log10 KH（KH = c_aq/p_gas，与官方 CO2(g) −1.4682 同一套），SI 钉 −3 时
+      # 水相活度 = 10^(log_k−3)，10^ 偏差 0.000。KH = 10^−1.02 = 0.0955。
+      # Sander 汇编独立给 Hcp = 9.5e-4 mol/(m³·Pa) = 0.0963 mol/(L·atm)，同一数。
+      h298_mol_l_atm: 0.0955
+      van_t_hoff_a_k: 570.0       # Sander 汇编 d(ln H)/d(1/T) ≈ 570 K
+      temperature_model: van_t_hoff
+    note: >-
+      合并库为此新增 Cl(0) 主组分、次级种 "2 Cl- = Cl2 + 2 e-"
+      （-log_k −45.9，即 E°(Cl2/Cl-)=1.358 V）与 Cl2(g) 相；
+      氯气在模型里因此既能溶解/电离，也能作为 H2+Cl2 化合通道的反应物
+
+  # ---------------------------------------------------------------
+  # 二氧化氮——合并库新增的 N(+4) 物种（硝酸盐热分解的招牌棕色气）
+  # ---------------------------------------------------------------
+  - key: no2_g
+    name: 二氧化氮
+    formula: NO₂
+    phase: gas
+    molar_mass_g: 46.01
+    gas_components: [["NO2(g)", 1.0]]
+    henry:
+      # 0.012 = 合并库里 NO2(g) 那一块的 10^-(-1.92)，两处同一数（与 Cl2 条目
+      # 同一个口径：PHASES 写成 "NO2 = NO2" 时 -log_k 就是 log10 KH）。
+      # NIST WebBook 给 NO2 的 Hcp ≈ 0.012 mol/(kg·bar)，但文献有效值散布
+      # 0.0070~0.041——偏大的那些把水解（3NO2+H2O→2HNO3+NO）和二聚
+      # （2NO2⇌N2O4）都算进去了。所以这里只登记物理溶解那一级，NO2 在水里
+      # 的真实归宿由水相氧化还原接管：合并库里为此新增
+      # "NO3- + 2 H+ + e- = NO2 + H2O / -log_k 13.19"（E° 0.78 V，一个电子；
+      # N(+4) 没有主组分，照 SO2 从 SO4-2 定义的办法挂在 NO3- 上）。
+      # van't Hoff 项：没查到 NO2 的统一 d(ln H)/d(1/T)（水解把表观溶解度的
+      # 温度依赖搅浑了），1300 K 只取"中等放热溶解"的量级，属演示尺度；
+      # 它只决定升温后溶解度掉多快，不决定 NO2 最终变成什么。
+      h298_mol_l_atm: 0.012
+      van_t_hoff_a_k: 1300.0
+      temperature_model: van_t_hoff
+    note: >-
+      棕色、刺激性；AgNO3/Pb(NO3)2/Cu(NO3)2 热分解都出它。合并库为它新增
+      水相定义与 NO2(g) 相（含 -T_c/-P_c/-Omega，缺三件套会让混有它的气相
+      直接报错），实测 SI 钉 −3 的稀溶液里 m_NO2 与 KH·10^SI·γ 相差 0.7%
+
+  # =================================================================
+  # 高温分解与金属燃烧（温度上限提到 2000℃ 后才够得着的一批反应）
+  # -----------------------------------------------------------------
+  # 共同口径：
+  #   - heat_j_mol：>0 放热、<0 吸热（与 phase_transitions.SolidDecomposition
+  #     一致）。数值由标准生成焓做 Hess 得到，ΔHf° 取常见手册值，属演示尺度。
+  #   - wet / dry 写同一套产物：湿单元被沸点潜热钉在 ~100℃，本来就到不了
+  #     这几百分以上的分解温度；两分支同写还能避免"水合/脱水"凭空增减质量。
+  #   - 产物名先按 PHREEQC 相名解析（Portlandite/Hematite/Anhydrite/Thenardite
+  #     都是库内真实固相，会继续溶解）；解析不到就退化成惰性残渣，残渣必须
+  #     在 residue_molar_mass_g 里给 g/mol，否则质量与热容按 0 计。
+  #   - Ea/A：Ea 取文献量级，A 校准到"该物质真实起始温度下几十秒到几十分钟
+  #     半衰、常温可忽略"。半衰期摘要见加载器输出，改 A 前先看那几行。
+  # =================================================================
+
+  # ---------------------------------------------------------------
+  # 熟石灰脱水：Ca(OH)2 -> CaO + H2O，~450–500℃
+  # ---------------------------------------------------------------
+  - key: ca_oh2_s
+    name: 熟石灰（氢氧化钙）
+    formula: Ca(OH)₂
+    phase: solid
+    molar_mass_g: 74.09
+    decomposition:
+      label: 熟石灰脱水
+      temperature_model: arrhenius
+      activation_j_mol: 215000.0
+      pre_exponential_s: 1.0e13
+      # Hess：CaO −635.1 + H2O(g) −241.8 − Ca(OH)2 −986.1 = +109.2 kJ/mol（吸热）
+      heat_j_mol: -109200.0
+      wet:
+        residue: [["CaO", 1.0]]
+        vapor_mol: 1.0
+      dry:
+        residue: [["CaO", 1.0]]
+        vapor_mol: 1.0
+    residue_molar_mass_g:
+      CaO: 56.08
+
+  # ---------------------------------------------------------------
+  # 氢氧化铁脱水：2 Fe(OH)3 -> Fe2O3 + 3 H2O，100–200℃ 就明显
+  # ---------------------------------------------------------------
+  - key: fe_oh3_s
+    name: 氢氧化铁（红褐色沉淀）
+    formula: Fe(OH)₃
+    phase: solid
+    molar_mass_g: 106.87
+    decomposition:
+      label: 氢氧化铁脱水
+      temperature_model: arrhenius
+      activation_j_mol: 100000.0
+      pre_exponential_s: 1.0e9
+      # Hess：0.5 Fe2O3 −824.2 + 1.5 H2O(g) −241.8 − Fe(OH)3 −824.2
+      #      = +49.4 kJ/mol（红泥一烤就变黑，吸热）
+      heat_j_mol: -49400.0
+      wet:
+        solids: [["Hematite", 0.5]]
+        vapor_mol: 1.5
+      dry:
+        solids: [["Hematite", 0.5]]
+        vapor_mol: 1.5
+
+  # ---------------------------------------------------------------
+  # 氢氧化铝脱水：2 Al(OH)3 -> Al2O3 + 3 H2O，250–400℃
+  # ---------------------------------------------------------------
+  - key: al_oh3_s
+    name: 氢氧化铝（白色沉淀）
+    formula: Al(OH)₃
+    phase: solid
+    molar_mass_g: 78.00
+    decomposition:
+      label: 氢氧化铝脱水
+      temperature_model: arrhenius
+      activation_j_mol: 120000.0
+      pre_exponential_s: 1.0e9
+      # Hess：0.5 Al2O3 −1675.7 + 1.5 H2O(g) −241.8 − Al(OH)3 −1277
+      #      ≈ +76 kJ/mol（吸热，阻燃填料的吸热分解就是这一条）
+      heat_j_mol: -76500.0
+      wet:
+        residue: [["Al2O3", 1.0]]
+        vapor_mol: 1.5
+      dry:
+        residue: [["Al2O3", 1.0]]
+        vapor_mol: 1.5
+    residue_molar_mass_g:
+      Al2O3: 101.96
+
+  # ---------------------------------------------------------------
+  # 氧化铁高温失氧：6 Fe2O3 -> 4 Fe3O4 + O2，~1450℃ 以上
+  # 只有把物理温度场上限提到 2000℃ 才够得着；化学侧仍截在 300℃。
+  # ---------------------------------------------------------------
+  - key: fe2o3_s
+    name: 氧化铁（铁锈）
+    formula: Fe₂O₃
+    phase: solid
+    molar_mass_g: 159.69
+    decomposition:
+      label: 氧化铁失氧
+      temperature_model: arrhenius
+      activation_j_mol: 500000.0
+      pre_exponential_s: 1.0e13
+      # Hess：4/6 Fe3O4 −1118.4 + 1/12 O2 − Fe2O3 −824.2 ≈ +78.6 kJ/mol（吸热）
+      heat_j_mol: -78600.0
+      wet:
+        gas: [["O2(g)", 0.1667]]
+        # 系数 0.6667 来自 6Fe2O3 -> 4Fe3O4 + O2：每摩尔 Fe2O3 只出 0.6667 摩尔
+        # Fe3O4。写 1.0 会平不平 Fe（左 2 个 Fe，右 3 个）。
+        residue: [["Fe3O4", 0.6667]]
+      dry:
+        gas: [["O2(g)", 0.1667]]
+        residue: [["Fe3O4", 0.6667]]
+    residue_molar_mass_g:
+      Fe3O4: 231.53
+    # 供氧账本走的是另一条终点：Fe2O3 -> 2 Fe + 1.5 O2（B 口径）。
+    # 热分解要到 Fe3O4 才停（上面那条，0.167 O2/mol，1450℃），但旁边有 Al/Mg
+    # 这类强还原剂时氧能被一路夺到铁单质——铝热的 ΔH 是 −851.5 kJ/mol Al2O3，
+    # 库内 Fe 相真实存在，所以这条落得了地。rank 4：空气和其它氧化剂都用完才轮到它。
+    oxidizer_oxygen:
+      label: 氧化铁供氧
+      o2_per_mol: 1.5
+      residue: [["Fe", 2.0]]
+      contact_rank: 4
+      heat_j_mol: -824200.0
+      note: Fe2O3->2Fe+1.5O2（B 口径，仅 Al/Mg 等强还原剂面前成立）
+
+  # ---------------------------------------------------------------
+  # 胆矾脱水：CuSO4·5H2O -> CuSO4 + 5 H2O，30℃ 起分步、100℃ 后快
+  # ---------------------------------------------------------------
+  - key: cuso4_5h2o_s
+    name: 胆矾（五水硫酸铜）
+    formula: CuSO₄·5H₂O
+    phase: solid
+    molar_mass_g: 249.68
+    decomposition:
+      label: 胆矾脱水
+      temperature_model: arrhenius
+      activation_j_mol: 90000.0
+      pre_exponential_s: 1.0e12
+      # 三步脱水焓之和 ~+170 kJ/mol（各步 +58.5/+52/+59 的量级），吸热。
+      # 蓝色晶体受热变白就是这条，也是"无水硫酸铜验水"的可逆演示。
+      heat_j_mol: -170000.0
+      wet:
+        residue: [["CuSO4", 1.0]]
+        vapor_mol: 5.0
+      dry:
+        residue: [["CuSO4", 1.0]]
+        vapor_mol: 5.0
+    residue_molar_mass_g:
+      CuSO4: 159.61
+
+  # ---------------------------------------------------------------
+  # 石膏脱水：CaSO4·2H2O -> CaSO4(硬石膏) + 2 H2O，~150℃
+  # 产物是库内真实相 Anhydrite，会继续按自己的动力学溶解。
+  # ---------------------------------------------------------------
+  - key: caso4_2h2o_s
+    name: 石膏（二水硫酸钙）
+    formula: CaSO₄·2H₂O
+    phase: solid
+    molar_mass_g: 172.17
+    decomposition:
+      label: 石膏脱水
+      temperature_model: arrhenius
+      activation_j_mol: 100000.0
+      pre_exponential_s: 1.0e11
+      # Hess：CaSO4 −1434.1 + 2 H2O(g) −241.8 − CaSO4·2H2O −2022.1 = +104.4 kJ/mol
+      heat_j_mol: -104400.0
+      wet:
+        solids: [["Anhydrite", 1.0]]
+        vapor_mol: 2.0
+      dry:
+        solids: [["Anhydrite", 1.0]]
+        vapor_mol: 2.0
+
+  # ---------------------------------------------------------------
+  # 芒硝脱水：Na2SO4·10H2O -> Na2SO4(无水芒硝) + 10 H2O
+  # 室温干燥空气里就会缓慢风化，32℃ 先溶在自己的结晶水里。
+  # ---------------------------------------------------------------
+  - key: na2so4_10h2o_s
+    name: 芒硝（十水硫酸钠）
+    formula: Na₂SO₄·10H₂O
+    phase: solid
+    molar_mass_g: 322.19
+    decomposition:
+      label: 芒硝脱水
+      temperature_model: arrhenius
+      activation_j_mol: 80000.0
+      pre_exponential_s: 1.0e8
+      # Hess（水合物 ΔHf° 取 −4345 kJ/mol 量级）：Na2SO4 −1387.1
+      # + 10 H2O(g) −2418.2 − 水合物 ≈ +540 kJ/mol。十个结晶水全部赶走，
+      # 吸热很大，所以芒硝是经典的储热材料。数值是量级估算，非逐步实测和。
+      heat_j_mol: -540000.0
+      wet:
+        solids: [["Thenardite", 1.0]]
+        vapor_mol: 10.0
+      dry:
+        solids: [["Thenardite", 1.0]]
+        vapor_mol: 10.0
+
+  # ---------------------------------------------------------------
+  # 泻盐脱水：MgSO4·7H2O -> MgSO4 + 7 H2O，~150–200℃
+  # ---------------------------------------------------------------
+  - key: mgso4_7h2o_s
+    name: 泻盐（七水硫酸镁）
+    formula: MgSO₄·7H₂O
+    phase: solid
+    molar_mass_g: 246.47
+    decomposition:
+      label: 泻盐脱水
+      temperature_model: arrhenius
+      activation_j_mol: 95000.0
+      pre_exponential_s: 1.0e9
+      # Hess：MgSO4 −1284.9 + 7 H2O(g) −1692.7 − 水合物 −3388 ≈ +410 kJ/mol
+      heat_j_mol: -410000.0
+      wet:
+        residue: [["MgSO4", 1.0]]
+        vapor_mol: 7.0
+      dry:
+        residue: [["MgSO4", 1.0]]
+        vapor_mol: 7.0
+    residue_molar_mass_g:
+      MgSO4: 120.37
+
+  # ---------------------------------------------------------------
+  # 氯化铵"升华"：NH4Cl -> NH3(g) + HCl(g)，~340℃ 完全解离
+  # 不是真升华：固体直接拆成两种气体，冷处又重新化回 NH4Cl。
+  # 两种气体都已在合并库里登记，所以能进顶空并被水吸收。
+  # ---------------------------------------------------------------
+  - key: nh4cl_s
+    name: 氯化铵
+    formula: NH₄Cl
+    phase: solid
+    molar_mass_g: 53.49
+    decomposition:
+      label: 氯化铵解离
+      temperature_model: arrhenius
+      activation_j_mol: 130000.0
+      pre_exponential_s: 1.0e9
+      # Hess：NH3 −45.9 + HCl −92.3 − NH4Cl −314.4 = +176.2 kJ/mol（吸热）
+      heat_j_mol: -176200.0
+      wet:
+        gas: [["NH3(g)", 1.0], ["HCl(g)", 1.0]]
+      dry:
+        gas: [["NH3(g)", 1.0], ["HCl(g)", 1.0]]
+
+  # ---------------------------------------------------------------
+  # 硝酸钾分解放氧：2 KNO3 -> 2 KNO2 + O2，~400℃（黑火药里的供氧体）
+  # ---------------------------------------------------------------
+  - key: kno3_s
+    name: 硝酸钾
+    formula: KNO₃
+    phase: solid
+    molar_mass_g: 101.10
+    decomposition:
+      label: 硝酸钾放氧
+      temperature_model: arrhenius
+      activation_j_mol: 170000.0
+      pre_exponential_s: 1.0e12
+      # 2KNO3 -> 2KNO2 + O2（~400℃）。Hess = ΔHf(KNO2) − ΔHf(KNO3)
+      # = (−369.8) − (−494.6) = +124.8 kJ/mol（吸热）。
+      # ΔHf(KNO2) 两说：CRC/Wikipedia 系 −369.8，另一派 −394.0（会得 +100.6）。
+      # 本轮没能在原始表上确认哪个对，取 CRC 系并把两说写在这里；两数的差
+      # 24 kJ/mol 会让"硝酸钾推进剂"的温度场差一截，谁要精确值必须复核。
+      # 整锅看着"放热"是燃料（碳/硫/糖）在烧，不是硝酸钾自己在放热。
+      heat_j_mol: -124800.0
+      wet:
+        gas: [["O2(g)", 0.5]]
+        residue: [["KNO2", 1.0]]
+      dry:
+        gas: [["O2(g)", 0.5]]
+        residue: [["KNO2", 1.0]]
+    residue_molar_mass_g:
+      KNO2: 85.10
+    # 黑火药/硝糖的供氧体就是这一条：0.5 O2/mol，残渣 KNO2（N 从 +5 到 +3）。
+    # 若旁边是碳/糖这类燃料，KNO2 还能继续被夺到 N2/K2CO3（B 口径 0.75～1.25），
+    # 那一级的终点相在合并库里建不起来，所以账本只记这一级，宁可少给氧。
+    oxidizer_oxygen:
+      label: 硝酸钾供氧
+      o2_per_mol: 0.5
+      residue: [["KNO2", 1.0]]
+      contact_rank: 2
+      heat_j_mol: -124800.0
+      note: 2KNO3->2KNO2+O2；ΔHf(KNO2) 两说未决，取 CRC 系 −369.8
+
+  # ---------------------------------------------------------------
+  # 硝酸银热分解：AgNO3 -> Ag + NO2 + 1/2 O2，~440–480℃
+  # -----------------------------------------------------------------
+  # 物质身份（含 12.7 M 溶解度与 AgNO3 相 log_k 2.21）沿用 substances.py 里
+  # 的内置值，这里只补分解：YAML 没写的字段保留代码现值。
+  # NO2 这个产物在合并库里原本不存在（N(+4) 没有主组分），所以先补了
+  # "NO3- + 2 H+ + e- = NO2 + H2O" 与 NO2(g) 相，见上面的 no2_g 条目。
+  # ---------------------------------------------------------------
+  - key: agno3_s
+    name: 硝酸银
+    formula: AgNO₃
+    phase: solid
+    molar_mass_g: 169.87
+    decomposition:
+      label: 硝酸银分解
+      temperature_model: arrhenius
+      activation_j_mol: 170000.0
+      pre_exponential_s: 3.0e9      # 440℃ t½≈11 min、500℃ ≈70 s、常温≈1e12 年
+      # AgNO3(s) -> Ag(s) + NO2(g) + 1/2 O2(g)。只有这一条写法配平得通：
+      # N 从 +5 只到 +4（NO2），氧多出 1/2 O2；先经 Ag2O 或出 NO 两条路都被
+      # 排除（Ag2O 在这个温度早就站不住，出 NO 需要 N 到 +2、氧化数对不上）。
+      # Hess = 0 + ΔHf(NO2,g) +33.18 + 0 − ΔHf(AgNO3,s)。
+      # ΔHf(AgNO3,cr) 两说：−124.4（《无机化合物的标准热力学数据》cr 行，
+      # 同表还给 ΔGf −33.4、S 140.9、Cp 93.1）与 −100.6（英文维基/CRC 系）。
+      # 这轮 NIST WebBook 抓取失败，没能裁决，取 −124.4 → 每 mol 吸热
+      # +157.6 kJ；取 −100.6 则 +133.8（差 15%，够让一锅银盐的温度场差一截）。
+      heat_j_mol: -157600.0
+      wet:
+        gas: [["NO2(g)", 1.0], ["O2(g)", 0.5]]
+        residue: [["Ag", 1.0]]
+      dry:
+        gas: [["NO2(g)", 1.0], ["O2(g)", 0.5]]
+        residue: [["Ag", 1.0]]
+    # 单质银：合并库里确有 Ag 相（"Ag + H+ = Ag+ + 0.5 H2"，-log_k −13.5，
+    # 即 E°(Ag+/Ag)=+0.799 V），但模型侧没登记单质银物质，所以按惰性残渣记
+    # 质量与热容。银不跟非氧化性水反应，这样记账现象上是对的；真要"银溶于
+    # 硝酸/热浓硫酸"就得给 Ag 建一个 Substance，让它走真实固相通路。
+    residue_molar_mass_g:
+      Ag: 107.87
+    # 没写 oxidizer_oxygen：硝酸银在配方里是银源而不是供氧体，账本会把它
+    # 当成 0.5 O2/mol 的燃料助推，实际没人这么用。分解出来的 O2 已经落在
+    # 本格气膜里，旁边有火照样吃得到，不需要账本再给一次氧。
+
+  # ---------------------------------------------------------------
+  # 硝酸钠热分解：2 NaNO3 -> 2 NaNO2 + O2，~500–600℃ 才明显
+  # 硝盐通则：K/Ca/Ba 这类最活泼那一档出亚硝酸盐+O2，Mg~Cu 那档出氧化物
+  # +NO2+O2，贵金属（Ag）直接出金属+NO2+O2。NaNO3 落在第一档。
+  # ---------------------------------------------------------------
+  - key: nano3_s
+    name: 硝酸钠（智利硝石）
+    formula: NaNO₃
+    phase: solid
+    molar_mass_g: 85.00
+    capability: solubility
+    note: >-
+      合并库里没有 NaNO3 相，本条自定义 "NaNO3 = Na+ + NO3-"；Na、N 主组分
+      都是现成的，所以拼库阶段不需要再动数据库
+    phreeqc:
+      phase_name: NaNO3
+      phase_reaction: "NaNO3 = Na+ + NO3-"
+      log_k: 1.75                  # 由 20℃ 溶解度 88 g/100g 水 折算（近似）
+      source: custom
+    dissolution:
+      model: mass_transfer
+      solubility_mol_l: 7.5
+      kd_m_s: 1.0e-5
+      density_kg_m3: 2260
+      temperature_model: arrhenius
+      arrhenius_ea_j_mol: 0.0      # 暂不启用温度修正
+    decomposition:
+      label: 硝酸钠放氧
+      temperature_model: arrhenius
+      activation_j_mol: 200000.0
+      pre_exponential_s: 1.1e10    # 400℃ t½≈7 d、700℃ 3.4 s、常温永不变
+      # 2NaNO3 -> 2NaNO2 + O2（熔点 308℃ 之上开始，~600℃ 才快）。
+      # Hess = ΔHf(NaNO2) − ΔHf(NaNO3) = (−359) − (−467.9) = +108.9 kJ/mol。
+      # ΔHf(NaNO3,s) 两说：−467.9（CRC/McMurry 系）与 −424.8（旧手册）；
+      # ΔHf(NaNO2,s) 另见 −362。取 CRC 系，按 −424.8 则只有 +65.8——差 40%，
+      # 谁要精确值必须复核原始表。
+      # NaNO2 自己 320℃ 以上还会继续拆（4NaNO2 -> 2Na2O + 4NO + O2），
+      # 本模型把 NaNO2 当惰性残渣，不再往下走，宁可少给这一步的氧。
+      heat_j_mol: -108900.0
+      wet:
+        gas: [["O2(g)", 0.5]]
+        residue: [["NaNO2", 1.0]]
+      dry:
+        gas: [["O2(g)", 0.5]]
+        residue: [["NaNO2", 1.0]]
+    residue_molar_mass_g:
+      NaNO2: 69.00
+    # 与 KNO3 同一级供氧体（0.5 O2/mol，N 从 +5 到 +3）；换成硝酸钠做氧化剂
+    # 的黑火药/硝糖配方走的就是这一条。
+    oxidizer_oxygen:
+      label: 硝酸钠供氧
+      o2_per_mol: 0.5
+      residue: [["NaNO2", 1.0]]
+      contact_rank: 2
+      heat_j_mol: -108900.0
+      note: 2NaNO3->2NaNO2+O2；ΔHf(NaNO3) 两说未决，取 CRC 系 −467.9
+
+  # ---------------------------------------------------------------
+  # 氯酸钾：2 KClO3 -> 2 KCl + 3 O2，实验室制氧的头一号氧化剂
+  # -----------------------------------------------------------------
+  # 真实过程分两步：先 4KClO3 -> 3KClO4 + KCl（~400℃，每 mol KClO3 −36 kJ），
+  # 再 KClO4 -> KCl + 2 O2（~480℃，−4 kJ）。合并库里建不出 KClO4 相，
+  # 所以本条直接记总账：1.5 O2/mol + 1 KCl，热也按总账的 −39 kJ/mol。
+  # 二氧化锰催化能把起始温度从 ~400℃ 拉到 150–240℃（课堂里控在 200℃），
+  # 但模型目前只有 H2O2 有催化通路（h2o2_catalyst），KClO3 没有，
+  # 所以这条只表达"不加催化剂 ~400℃ 才分解"。
+  # ---------------------------------------------------------------
+  - key: kclo3_s
+    name: 氯酸钾
+    formula: KClO₃
+    phase: solid
+    molar_mass_g: 122.55
+    capability: solubility
+    note: >-
+      合并库里没有 KClO3 相，本条自定义 "KClO3 = K+ + ClO3-"；
+      Cl(5)/ClO3- 主组分已在合并库（取自 LLNL），拼库不用改数据库。
+      产物 KCl 是库内真实相 Sylvite，会继续溶解
+    phreeqc:
+      phase_name: KClO3
+      phase_reaction: "KClO3 = K+ + ClO3-"
+      log_k: -0.49                 # 由 20℃ 溶解度 7.3 g/100g 水 折算（近似）
+      source: custom
+    dissolution:
+      model: mass_transfer
+      solubility_mol_l: 0.57       # 7.3 g/100 g 水 @20℃（Merck 系；25℃ 8.15 g/100 mL ≈ 0.67 M）
+      kd_m_s: 1.0e-5
+      density_kg_m3: 2320
+      temperature_model: arrhenius
+      arrhenius_ea_j_mol: 0.0
+    decomposition:
+      label: 氯酸钾放氧
+      temperature_model: arrhenius
+      activation_j_mol: 130000.0
+      pre_exponential_s: 3.0e8     # 400℃ t½≈28 s、200℃ 6 d、常温≈1e6 年
+      # Hess = ΔHf(KCl,s) − ΔHf(KClO3,s) = (−436.68) − (−397.7) = −38.95 kJ/mol
+      # （放热，故写正）。ΔHf(KClO3,s) 另有 −391.6 一说 → −45.1 kJ/mol，
+      # 差 15%；KClO3 是这堆盐里少见的**放热**分解，所以它能自己把自己烧起来。
+      heat_j_mol: 39000.0
+      wet:
+        gas: [["O2(g)", 1.5]]
+        solids: [["Sylvite", 1.0]]
+      dry:
+        gas: [["O2(g)", 1.5]]
+        solids: [["Sylvite", 1.0]]
+    # 1.5 O2/mol、contact_rank 1（与高锰酸钾同档，比 KNO3/NaNO3 的 2 更容易
+    # 把氧交出去）：这就是"氯酸钾做氧化剂的烟火比硝酸盐的猛"的模型口径。
+    oxidizer_oxygen:
+      label: 氯酸钾供氧
+      o2_per_mol: 1.5
+      residue: [["Sylvite", 1.0]]
+      contact_rank: 1
+      heat_j_mol: 39000.0
+      note: 2KClO3->2KCl+3O2；跳过 KClO4 中间步（无相可建），总账 −39 kJ/mol
+
+  # ---------------------------------------------------------------
+  # 菱铁矿煅烧：FeCO3 -> FeO + CO2，~400–500℃（缺氧条件）
+  # 空气里本会继续氧化成 Fe2O3，本模型不建模这一步氧化。
+  # ---------------------------------------------------------------
+  - key: feco3_s
+    name: 菱铁矿（碳酸亚铁）
+    formula: FeCO₃
+    phase: solid
+    molar_mass_g: 115.85
+    decomposition:
+      label: 菱铁矿煅烧
+      temperature_model: arrhenius
+      activation_j_mol: 180000.0
+      pre_exponential_s: 1.0e10
+      # Hess：FeO −272.0 + CO2 −393.5 − FeCO3 −740.4 = +42.9 kJ/mol（吸热）
+      heat_j_mol: -42900.0
+      wet:
+        gas: [["CO2(g)", 1.0]]
+        residue: [["FeO", 1.0]]
+      dry:
+        gas: [["CO2(g)", 1.0]]
+        residue: [["FeO", 1.0]]
+    residue_molar_mass_g:
+      FeO: 71.85
+
+  # ---------------------------------------------------------------
+  # 白云石分解：CaMg(CO3)2 -> CaO + MgO + 2 CO2，~800–900℃
+  # ---------------------------------------------------------------
+  - key: dolomite_s
+    name: 白云石
+    formula: CaMg(CO₃)₂
+    phase: solid
+    molar_mass_g: 184.40
+    decomposition:
+      label: 白云石分解
+      temperature_model: arrhenius
+      activation_j_mol: 200000.0
+      pre_exponential_s: 1.0e10
+      # Hess：CaO −635.1 + MgO −601.6 + 2 CO2 −393.5 − 白云石 −2326.3
+      #      = +302.6 kJ/mol（两个碳酸根，吸热接近碳酸钙的两倍）
+      heat_j_mol: -302600.0
+      wet:
+        gas: [["CO2(g)", 2.0]]
+        solids: [["Portlandite", 1.0]]
+        residue: [["MgO", 1.0]]
+      dry:
+        gas: [["CO2(g)", 2.0]]
+        solids: [["Portlandite", 1.0]]
+        residue: [["MgO", 1.0]]
+    residue_molar_mass_g:
+      MgO: 40.30
+
+  # ---------------------------------------------------------------
+  # 二氧化锰失氧：2 MnO2 -> Mn2O3 + 0.5 O2，~535℃
+  # 于是高锰酸钾受热会级联：KMnO4 -> MnO2 ->（再烧）Mn2O3 + O2。
+  # ---------------------------------------------------------------
+  - key: mno2_s
+    name: 二氧化锰
+    formula: MnO₂
+    phase: solid
+    molar_mass_g: 86.94
+    decomposition:
+      label: 二氧化锰失氧
+      temperature_model: arrhenius
+      activation_j_mol: 250000.0
+      pre_exponential_s: 1.0e14
+      # 2MnO2 -> Mn2O3 + 0.5 O2（530–600℃）。Hess：0.5×ΔHf(Mn2O3) − ΔHf(MnO2)
+      # = 0.5×(−959～−971) − (−519.7) = +34.5～+40.5 kJ/mol（吸热）。
+      # ΔHf(Mn2O3) 两说（CRC 系 −959、另一表 −971），差 6 kJ/mol，取靠上的那个。
+      # 原先写 −11.1 kJ/mol 是用了一个不在任何标准表区间里的 ΔHf(Mn2O3)=−1019.6。
+      heat_j_mol: -40500.0
+      wet:
+        gas: [["O2(g)", 0.25]]
+        # 系数必须是 0.5：每摩尔 MnO2 只生成 0.5 摩尔 Mn2O3，写 1.0 就不平 Mn。
+        residue: [["Mn2O3", 0.5]]
+      dry:
+        gas: [["O2(g)", 0.25]]
+        residue: [["Mn2O3", 0.5]]
+    residue_molar_mass_g:
+      Mn2O3: 157.88
+    # 供氧账本：>900℃ 还有 Mn2O3->Mn3O4 那一级（累计 0.333 O2/mol），本模型不建模。
+    # 铝热语境下 MnO2 能被夺到 Mn 单质（1.0 O2/mol），那是 B 口径，比这里大 4 倍。
+    oxidizer_oxygen:
+      label: 二氧化锰供氧
+      o2_per_mol: 0.25
+      residue: [["Mn2O3", 0.5]]
+      contact_rank: 3
+      heat_j_mol: -40500.0
+      note: 2MnO2->Mn2O3+0.5O2，530–600℃ 才真的放氧
+
+  # =================================================================
+  # 金属燃料：产物是固体氧化物，走 combustion.solid_products 这条通路
+  # -----------------------------------------------------------------
+  # 名字能解析成 PHREEQC 相的（Hematite）会变成能继续溶解的真实固相；
+  # 解析不到的（ZnO/CuO/Al2O3）退化成惰性残渣，需要 residue_molar_mass_g。
+  # 相名/摩尔质量必须与 substances.py 的登记一致，否则火焰按相名反查不到燃料。
+  # =================================================================
+
+  # ---------------------------------------------------------------
+  # 铁：4 Fe + 3 O2 -> 2 Fe2O3（细铁粉/铁丝在强热能烧起来）
+  # ---------------------------------------------------------------
+  - key: fe_s
+    name: 铁钉（单质铁）
+    formula: Fe
+    phase: solid
+    molar_mass_g: 55.85
+    phreeqc:
+      phase_name: Fe
+      source: merged
+    combustion:
+      o2_per_mol: 0.75
+      # ΔHf° Fe2O3 −824.2 kJ/mol ÷ 2 mol Fe = 412.1 kJ/mol Fe
+      heat_j_per_mol: 412100.0
+      ignition_c: 450.0
+      burn_rate_per_s: 0.05
+      solid_products: [["Hematite", 0.5]]
+      flame_temp_c: 1400.0
+      flame_tint_rgb: [0.98, 0.55, 0.18]
+      note: "4 Fe + 3 O2 -> 2 Fe2O3；产物按赤铁矿登记，会继续缓慢溶解"
+
+  # ---------------------------------------------------------------
+  # 锌：Zn + 0.5 O2 -> ZnO（先熔 420℃，再烧出蓝绿色焰）
+  # ---------------------------------------------------------------
+  - key: zn_s
+    name: 锌粒（单质锌）
+    formula: Zn
+    phase: solid
+    molar_mass_g: 65.38
+    phreeqc:
+      phase_name: Zn
+      source: merged
+    combustion:
+      o2_per_mol: 0.5
+      heat_j_per_mol: 348000.0     # ΔHf° ZnO −348.0 kJ/mol
+      ignition_c: 480.0
+      burn_rate_per_s: 0.10
+      solid_products: [["ZnO", 1.0]]
+      flame_temp_c: 1000.0
+      flame_tint_rgb: [0.45, 0.85, 0.65]
+      note: "Zn + 0.5 O2 -> ZnO；白色锌烟，库里没有锌相故按残渣记账"
+    residue_molar_mass_g:
+      ZnO: 81.38
+
+  # ---------------------------------------------------------------
+  # 铝：2 Al + 1.5 O2 -> Al2O3（粉/箔在强热下白光耀眼）
+  # substances.py 原先按"钝化膜不建模、铝箔在热水里不会像粉末那样燃烧"
+  # 故意不登记铝；温度上限提到 2000℃ 后这条燃烧够得着了，烧速仍给慢值，
+  # 用来近似钝化膜的抑制。
+  # ---------------------------------------------------------------
+  - key: al_s
+    name: 铝片（单质铝）
+    formula: Al
+    phase: solid
+    molar_mass_g: 26.98
+    phreeqc:
+      phase_name: Al
+      source: merged
+    combustion:
+      o2_per_mol: 0.75
+      heat_j_per_mol: 837850.0     # ΔHf° Al2O3 −1675.7 kJ/mol ÷ 2 mol Al
+      ignition_c: 400.0
+      burn_rate_per_s: 0.08
+      solid_products: [["Al2O3", 0.5]]
+      flame_temp_c: 1800.0
+      flame_tint_rgb: [0.92, 0.92, 0.98]
+      note: "2 Al + 1.5 O2 -> Al2O3；强白光，产物氧化铝按残渣记账"
+    residue_molar_mass_g:
+      Al2O3: 101.96
+
+  # ---------------------------------------------------------------
+  # 铜：2 Cu + O2 -> 2 CuO（不起火焰，只是强热下表面发黑 + 绿色焰色）
+  # ---------------------------------------------------------------
+  - key: cu_s
+    name: 铜片（单质铜）
+    formula: Cu
+    phase: solid
+    molar_mass_g: 63.55
+    phreeqc:
+      phase_name: Cu
+      source: merged
+    combustion:
+      o2_per_mol: 0.5
+      heat_j_per_mol: 155200.0     # ΔHf° CuO −155.2 kJ/mol
+      ignition_c: 800.0
+      burn_rate_per_s: 0.02
+      solid_products: [["CuO", 1.0]]
+      flame_temp_c: 1100.0
+      flame_tint_rgb: [0.35, 0.85, 0.45]
+      note: "2 Cu + O2 -> 2 CuO；烧得极慢（表面氧化），绿色是铜的发射色"
+    residue_molar_mass_g:
+      CuO: 79.55
+
+  # =================================================================
+  # 糖类与碘：三条"看得见的现象"物质（硝糖、面粉尘燃、碘的紫烟）
+  # -----------------------------------------------------------------
+  # 蔗糖/淀粉是整分子有机物，库里按拟元素登记（同 Ethanol/Peroxide 先例）：
+  # PHREEQC 侧只有 "Sucrose = Sucrose" 这一条，溶解不产生离子、不改 pH、
+  # 不参与氧化还原，所以燃烧热只能由 combustion 层记账，别让化学层猜。
+  # 两者的饱和溶解度都是在合并库上实测出来的（phreeqc.exe 3.8.9），
+  # 不是抄手册：蔗糖 m=5.888 mol/kgw，淀粉 m=1.0e-3 mol/kgw。
+  # =================================================================
+
+  # ---------------------------------------------------------------
+  # 蔗糖：C12H22O11 + 12 O2 -> 12 CO2 + 11 H2O（溶得快，燃得慢）
+  # ---------------------------------------------------------------
+  - key: sucrose_s
+    name: 蔗糖（白糖/冰糖）
+    formula: C₁₂H₂₂O₁₁
+    phase: solid
+    molar_mass_g: 342.30
+    capability: solubility
+    pseudo_element: {master_species: Sucrose, gfw: 342.297}
+    note: >-
+      合并库 Sucrose 拟元素（整分子投放，不偶联氧化还原）；相块 log_k=0.77
+      由实测饱和溶解度 5.89 mol/kgw 换算（γ=1 近似，浓糖水 a_w≈0.73 明显偏离 1）；
+      非电解质，溶解不产生离子也不改 pH。与 KNO3 混配即硝糖
+      （oxidizer_oxygen 供氧 + 本燃料）
+    phreeqc:
+      phase_name: Sucrose
+      source: merged                 # 相块写在 phreeqc_merged.dat 的 PHASES 里
+    dissolution:
+      model: mass_transfer
+      # 2.59 mol/L = 67 w/w% 糖水（密度 1.327 g/mL）换算。相那边按
+      # 5.89 mol/kgw（phreeqc.exe 实测饱和 m_Sucrose=5.8884）记，两个口径不同：
+      # 一个是每升溶液、一个是每千克水，浓糖水差得不少。
+      solubility_mol_l: 2.59
+      kd_m_s: 8.0e-6
+      density_kg_m3: 1580
+      temperature_model: arrhenius
+      arrhenius_ea_j_mol: 15000.0
+      note: 白糖晶体溶解比食盐慢一档，kd 取食盐同量级偏小
+    combustion:
+      o2_per_mol: 12.0
+      # LHV 口径（产物水为蒸汽，与 ethanol 的 1235000 同一套）：
+      # HHV 5644 kJ/mol − 11×44.016 kJ/mol(水汽化) = 5160 kJ/mol = 15.07 MJ/kg，
+      # 文献 LHV 15.0 MJ/kg。
+      heat_j_per_mol: 5160000.0
+      # 纯糖粉实测自燃 567 ℃；300 ℃ 是为了让"KNO3 供氧 + 明火"的硝糖点得着，
+      # 单靠糖自己烧不到这个温度。
+      ignition_c: 300.0
+      burn_rate_per_s: 0.08
+      gas_products: [["CO2", 12.0]]
+      water_vapor_per_mol: 11.0
+      flame_temp_c: 1400.0
+      flame_tint_rgb: [0.95, 0.55, 0.18]
+      note: >-
+        C12H22O11 + 12 O2 -> 12 CO2 + 11 H2O；热解按脱水成炭
+        C12H22O11 -> 12 C + 11 H2O（焦糖化的净反应，放热 438 kJ/mol）。
+        文献自燃点 567 ℃，这里 300 ℃ 是硝糖（KNO3 紧贴供氧）配比的演示值
+      pyrolysis:
+        threshold_c: 280.0           # 声明性字段，加载器不读（代码固定 280 ℃）
+        rate_per_s: 0.02
+        products: []                 # 脱水只出蒸汽和炭，没有可燃气体
+        water_vapor_per_mol: 11.0
+        char_per_mol: 12.0
+        heat_j_per_mol: 438000.0     # >0 放热；焦糖化脱水按此量级记
+
+  # ---------------------------------------------------------------
+  # 淀粉：(C6H10O5)n，按单体计量；冷水几乎不溶，所以它是"一直在那儿"的固相
+  # ---------------------------------------------------------------
+  - key: starch_s
+    name: 淀粉（面粉/米浆）
+    formula: C₆H₁₀O₅
+    phase: solid
+    molar_mass_g: 162.14
+    capability: solubility
+    pseudo_element: {master_species: Starch, gfw: 162.141}
+    note: >-
+      合并库 Starch 拟元素，按单体 C6H10O5 计量；相块 log_k=−3.0 即实测单体
+      溶解度 1.0e-3 mol/kgw（γ=1 近似），冷水里几乎全是固体；60~80 ℃ 糊化只是
+      吸水膨胀，本模型不建这层温度依赖。遇 I2(aq) 显蓝色，规则在
+      substances.COLOUR_REACTIONS
+    phreeqc:
+      phase_name: Starch
+      source: merged
+    dissolution:
+      model: mass_transfer
+      # 实测饱和 m_Starch = 1.0e-3 mol/kgw（phreeqc.exe，log_k −3.0 反算）：
+      # 冷水里基本全是固体，这正是"碘液滴在面粉上变蓝"能成立的前提。
+      solubility_mol_l: 1.0e-3
+      kd_m_s: 5.0e-6
+      density_kg_m3: 1500
+      temperature_model: arrhenius
+      arrhenius_ea_j_mol: 15000.0
+      note: 颗粒表面先水化成凝胶层，传质比同粒径盐慢，kd 取小值
+    combustion:
+      o2_per_mol: 6.0
+      # 单体口径 LHV：ΔHf(纤维素单体) −1041.8 kJ/mol → HHV 2748 kJ/mol，
+      # 减 5×44.016 水汽化 = 2528 kJ/mol = 15.59 MJ/kg（文献约 15.4）。
+      heat_j_per_mol: 2528000.0
+      # 粉尘云实测最优着火 420~470 ℃、堆积层约 230 ℃；380 ℃ 取两者之间，
+      # 让"面粉扬尘遇到明火闪燃"点得着又不等于永不自燃。
+      ignition_c: 380.0
+      burn_rate_per_s: 0.12
+      gas_products: [["CO2", 6.0]]
+      water_vapor_per_mol: 5.0
+      flame_temp_c: 1300.0
+      flame_tint_rgb: [0.98, 0.66, 0.28]
+      note: >-
+        C6H10O5 + 6 O2 -> 6 CO2 + 5 H2O（每摩单体）；热解脱水成炭
+        C6H10O5 -> 6 C + 5 H2O。粉尘云实测最低着火 420~470 ℃、堆积层约 230 ℃，
+        380 ℃ 取两者之间的演示值
+      pyrolysis:
+        threshold_c: 280.0
+        rate_per_s: 0.03
+        products: []
+        water_vapor_per_mol: 5.0
+        char_per_mol: 6.0
+        heat_j_per_mol: 167000.0     # >0 放热
+
+  # ---------------------------------------------------------------
+  # 碘单质：既能溶（1.34e-3 mol/L）、能从水里挥发（亨利），更能直接升华
+  # ---------------------------------------------------------------
+  - key: i2_s
+    name: 碘单质
+    formula: I₂
+    phase: solid
+    molar_mass_g: 253.81
+    capability: solubility
+    note: >-
+      合并库自定义 I2 相，相块 log_k=−2.87 由实测溶解度 1.34e-3 mol/L 换算；
+      水中以 I2(aq)/I3- 分配。挥发走亨利通路（下面的 VOLATILE_SPECS 备注），
+      固面直接进气相走下面的 sublimation 通路，两条各管各的界面
+    phreeqc:
+      phase_name: I2
+      source: merged
+    dissolution:
+      model: mass_transfer
+      solubility_mol_l: 1.34e-3
+      kd_m_s: 1.0e-5
+      density_kg_m3: 4930
+      temperature_model: arrhenius
+      arrhenius_ea_j_mol: 15000.0
+      note: 溶解度约 1.34e-3 mol/L，微溶；紫红色来自 I2(aq) 本色
+    sublimation:
+      gas_name: I2(g)
+      # log10(mmHg) = a − b/(T_K + c)，代码里传的 T 是摄氏，c=273.15 即开尔文形式。
+      # 实测校核：25 ℃ → 0.3050 mmHg = 40.7 Pa（文献 40.6 Pa）；
+      # 113.6 ℃ → 90.8 mmHg ≈ 0.12 bar，与碘的三相点（113.6 ℃、0.12 bar）对齐。
+      antoine_log10_mmhg: [10.2829, 3219.6, 273.15]
+      # ΔH_sub 由上面这组 Antoine 反推 ≈ 61.7 kJ/mol，文献 62.4 kJ/mol。
+      # 登记为正数：升华吸热，代码按 −ΔH·n/dt 写进热源数组（放热为正）。
+      delta_h_sub_j_mol: 61700.0
+      transfer_coeff_per_bar_s: 0.5
+      # 每步最多升 20%：升华是表面过程，一次抽走大半会让"紫烟慢慢变浓"变成跳变。
+      max_fraction_per_step: 0.2
+      observation: 紫色碘蒸气
+      note: >-
+        纯固体活度=1，平衡分压只由 Antoine 蒸气压决定，不乘摩尔分数；
+        反压取顶空 I2 分压——开口容器恒 0（一直升），密闭容器升到饱和自动停
+    # 升华之外的另一条路：溶解态 I2(aq) 从水面挥发，走亨利定律。
+    # 加载器目前只认 antoine/power_law 两种 volatility 形式，亨利那条留在代码里
+    # （phase_transitions.VOLATILE_SPECS["I2"]：KH=0.13 mol/(L·atm)，A=2200 K）。
+
+  # =================================================================
+  # TEMPLATE：复制这一整块，改成新物质。删掉用不到的块。
+  # =================================================================
+  # - key: new_substance_key          # 唯一，小写下划线
+  #   name: 中文名
+  #   formula: "化学式"
+  #   phase: solid                    # solid | liquid | gas
+  #   molar_mass_g: 0.0
+  #   capability: exact               # exact | solubility | derived | unsupported
+  #   note: ""
+  #   # ---- 固相：PHREEQC 相 + 溶解动力学 ----
+  #   phreeqc:
+  #     phase_name: "PhaseName"
+  #     phase_reaction: "PhaseName = A+ + B-"   # 仅自定义相需要；库内相删此行
+  #     log_k: 0.0
+  #     source: phreeqc.dat            # phreeqc.dat | merged | custom
+  #   dissolution:                     # 缺整块 = 沿用 substances.SOLID_KINETICS 现值
+  #     model: mass_transfer           # mass_transfer | calcite_pwp | tst | inert
+  #     solubility_mol_l: 0.0          # 传质/TST 用
+  #     kd_m_s: 1.0e-5                 # 传质系数（mass_transfer / TST 反算 k）
+  #     rate_constant_mol_m2_s: 0.0    # TST 直接给 k（优先于 kd·Cs）
+  #     density_kg_m3: 2200.0          # 收缩球比表面用
+  #     temperature_model: arrhenius   # arrhenius | pwp | constant
+  #     arrhenius_ea_j_mol: 0.0        # 0=不随温度；>0 启用 k(T) 修正
+  #   decomposition:                   # 固相热分解（无则整块删）
+  #     label: "中文名"
+  #     temperature_model: arrhenius
+  #     activation_j_mol: 120000.0     # Ea
+  #     pre_exponential_s: 1.0e12      # A
+  #     heat_j_mol: 0.0                # >0 放热，<0 吸热
+  #     residue_molar_mass_g: {}       # 本块残渣的 g/mol（也可写在物质层）
+  #     wet:  {gas: [], solids: [], residue: [], solution_elements: [], vapor_mol: 0.0}
+  #     dry:  {gas: [], solids: [], residue: [], solution_elements: [], vapor_mol: 0.0}
+  #   residue_molar_mass_g: {}         # 残渣/固体产物的 g/mol，缺了质量按 0 计
+  #   h2o2_catalyst:                   # 能催化双氧水分解时填
+  #     potency_l_mol_s: 0.0
+  #   # ---- 液相 ----
+  #   fluid_type: 0                    # 新增液体才有；phreeqc_config.WATER_COMPOSITIONS 键
+  #   pseudo_element: {master_species: "", gfw: 0.0}   # 有机分子等拟元素才填
+  #   liquid_composition:
+  #     fluid_type: 0
+  #     element_totals: {}             # PHREEQC 组分名 → 元素总量 mol/L
+  #   volatility:                      # 可挥发时填
+  #     gas_name: "GasName(g)"
+  #     model: antoine                 # antoine | power_law
+  #     antoine_log10_mmhg: [a, b, c]  # log10(mmHg)=a-b/(T+c)
+  #     transfer_coeff_per_bar_s: 0.5
+  #     max_fraction_per_step: 0.5
+  #     temperature_model: antoine
+  #   sublimation:                     # 纯固体直接进气相（不经溶解态）
+  #     gas_name: "GasName(g)"
+  #     antoine_log10_mmhg: [a, b, c]  # 固相蒸气压；c=273.15 即开尔文形式
+  #     delta_h_sub_j_mol: 0.0         # >0 吸热热量，代码按 −ΔH·n/dt 进热源
+  #     transfer_coeff_per_bar_s: 0.5  # 推进速率：fraction=1−exp(−k·Δp·dt)
+  #     max_fraction_per_step: 0.2     # 升华是表面过程，别一步抽干
+  #     observation: ""                # 本帧发生后报给界面的现象文案
+  #   # ---- 气相 ----
+  #   gas_components: [["GasName(g)", 1.0]]
+  #   henry:
+  #     h298_mol_l_atm: 0.0
+  #     van_t_hoff_a_k: 0.0
+  #     salting_coeff_per_m_cl: 0.0
+  #     temperature_model: van_t_hoff
+  #     kinetic_component: false
+  #     dissolved_elements: []
+  #     dissolved_species: ""
+  #   # ---- 燃烧/热解燃料 ----
+  #   combustion:
+  #     o2_per_mol: 0.0
+  #     heat_j_per_mol: 0.0
+  #     ignition_c: 0.0                # 缺省=0，等于永不自燃，务必填
+  #     burn_rate_per_s: 0.0           # 缺省=0，等于烧不动，务必填
+  #     temperature_model: ignition_step   # 声明性字段，加载器不读
+  #     gas_products: []               # 气态产物（CO2/SO2/N2/CH4 才有气相库存通路）
+  #     solid_products: []             # 固体产物：相名→真实固相，否则→残渣
+  #     water_vapor_per_mol: 0.0
+  #     flame_temp_c: 1100.0           # 仅用于火焰着色，不进热量账
+  #     flame_tint_rgb: null           # [r,g,b]，null=只按色温取黑体色
+  #     burn_arrhenius_ea_j_mol: 0.0   # >0 时烧速随温度放大
+  #     note: ""
+  #     lfl_pct: null
+  #     ufl_pct: null
+  #     pyrolysis:
+  #       threshold_c: 280.0
+  #       rate_per_s: 0.02
+  #       products: []
+  #       water_vapor_per_mol: 0.0
+  #       char_per_mol: 0.0
+  #       heat_j_per_mol: 0.0

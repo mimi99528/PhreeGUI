@@ -18,17 +18,25 @@ _particle_solutions 的第 i 行属于"id == i 的那个粒子"，而不是"当�
 """
 
 import logging
+import math
 import os
-import time
 import warnings
 from dataclasses import dataclass, field
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 import numpy as np
 import phreeqcrm
+import combustion
+import fire
+import gas_combination
+import gas_transport
+import oxidizer_ledger
+import phase_transitions as phase
 import reaction_kinetics as kinetics
 import substances
 from modular_mesh_system.utils.config import CONFIG
+from thermal_model import CHEM_MAX_TEMPERATURE_C, ThermalField
+from vessel_model import VESSEL_PRESETS, VesselModel
 from utils import build_consecutive_mapping
 from phreeqc_config import (
     WATER_COMPOSITIONS,
@@ -87,15 +95,14 @@ if not _chem_logger.handlers:
 # ==================== 默认配置 ====================
 CHEM_GRID_DIM: int = 10          # 化学单元网格边长（10×10×10 = 1000 个单元）
 CHEM_STEP_RATIO: int = 3        # 每 N 帧物理步执行一次化学步
-# 默认化学时间步（秒）—— 口径是"真实时间"：化学时钟应当和墙上时钟一样走。
-# GUI 每个定时器 tick 跑 physics_substeps 个物理帧、每 chem_step_ratio(=3) 帧
-# 才做一次化学步，所以固定步长只有在"化学步频恰好等于 1/dt"时才等于真实时间。
-# 实测（27 个盐酸粒子、1× 速度）化学步约 19.4 次/秒，固定 0.067 s 会让化学时间
-# 跑到墙钟的 1.30 倍；负载一变（粒子更多、机器更慢）这个倍数就跟着变。
-# 因此 GUI 默认打开"化学时间＝真实时间"，由 worker 每帧把 chem_dt 覆写成
-# "距上次化学步真实经过的秒数"。这里的值只剩两个用途：CoupledSimulation 单独
-# 使用时的默认值，以及 GUI 自动模式下第一帧化学步（还没有可测间隔）的兜底值。
-# 0.067 ≈ 1/15，取自用户给的"一秒 15 次化学步"口径。
+# 默认化学时间步（秒）—— 仅在手动固定步长模式下使用。
+# 【时间基准 2026-12-02】物理是主时钟：每个物理步真实推进
+# CONFIG.DEFAULT_TIME_STEP（默认 1.581 ms，还要被 CFL 进一步截小），
+# 化学/热学/燃烧只能按"累计的物理时间"推进。旧实现用墙钟计时，实测
+# 3.5–11 倍的化学/物理时差（物理 0.285× 实时，化学 1× 实时），
+# 同一实验在不同机器上结果不同。
+# 自动模式下 chem_dt = 距上次化学步累计的物理时间；这里的 0.067 只在
+# CoupledSimulation 单独使用、且未开启自动模式时生效。
 DEFAULT_CHEM_DT: float = 0.067
 CHEM_MAX_RETRIES: int = 3       # PHREEQCRM.RunCells() 失败时最大重试次数
 GAS_MOLAR_VOLUME_L: float = 24.465  # 25℃、1 atm 理想气体摩尔体积（L/mol）
@@ -314,16 +321,79 @@ class CoupledSimulation:
         self.chem_step_ratio: int = chem_step_ratio
         self.chem_dt: float = chem_dt
         self.chem_diffusion_m2_s: float = float(chem_diffusion_m2_s)
-        # 化学时间＝真实时间（GUI 默认打开）：每次执行化学步时，把 chem_dt 覆写成
-        # "距上一次执行化学步真实过了多少秒"。读表点必须在这里（化学步执行处），
-        # 不能在按帧/按 tick 的地方 —— 一个 tick 会跑 physics_substeps 次 step()，
-        # 实测按 tick 计时会把同一段真实时间加好几遍（比值虚高到 2.9）。
+        # 化学时间＝物理时间（GUI 默认打开）：每个物理步把实际用的 dt
+        # （CFL 截断后的 solver.dt）累加进来，化学步执行时把累计值作为 chem_dt。
+        # 这样化学/物理永远是同一个时钟，卡顿、粒子数、机器快慢都不会改变比值。
         self.chem_real_time: bool = False
-        self._last_chem_wall: Optional[float] = None
+        self._physics_time_since_chem: float = 0.0
         self.accumulated_chem_dt: float = 0.0
 
         # 化学场
         self.chem_field = ChemicalField(chem_grid_dim, particle_volume)
+
+        # ── 温度场 ──
+        # 与化学场同网格、同域：1000 单元、每单元一份温度/水量/固体量。
+        # 物理步每帧推进（dt = 实际物理 dt），化学步把 cell_temp 下发给
+        # PhreeqcRM，物理层通过 particle_temperatures() 拿 Boussinesq 浮力。
+        # 温度场几何必须用物理米：domain_size 此刻是模拟单位
+        # （1 unit = 0.1 m），initialize() 对齐容器后还会按真实尺寸重建。
+        self.thermal = ThermalField(
+            n_cells_per_dim=chem_grid_dim,
+            domain_size=tuple(
+                float(v) * float(CONFIG.METERS_PER_UNIT)
+                for v in self.domain_size),
+        )
+        # 容器顶空压力（bar 绝压）。开口容器 = 环境压力；密封容器由
+        # vessel_model 累加气体、按顶空理想气体 + 饱和水蒸气压算。
+        self.vessel = VesselModel()
+        self.headspace_pressure_bar: float = self.vessel.last_pressure_bar
+        self.failure_reason: Optional[str] = None
+
+        # ── 燃烧 / 热解 ──
+        # 每帧在温度推进之前跑：燃烧放热作为热源注入温度场，热解气与
+        # 燃烧产物进入单元气泡库存或顶空。燃料三路来源见 _step_combustion。
+        self.combustion = combustion.CombustionModel()
+        self._combustion_heat_w: np.ndarray = np.zeros(
+            self.chem_field.n_cells, dtype=np.float64)
+        # 固体氧化剂被夺氧这一步的吸/放热（J/帧·单元）与累计取氧量（mol）。
+        # KNO3 交氧要吸 124.8 kJ/mol，所以硝酸钾推进剂比纯氧烧得凉——这一项
+        # 不记进温度场，火焰温度就会凭空偏高。
+        self._oxidizer_heat_w: np.ndarray = np.zeros(
+            self.chem_field.n_cells, dtype=np.float64)
+        self._oxidizer_o2_used_mol = 0.0
+        # 气-气化合（H2+Cl2、NH3+HCl 白烟）的本帧放热，W/单元，每帧在
+        # _step_gas_combinations 开头归零。
+        self._gas_combination_heat_w: np.ndarray = np.zeros(
+            self.chem_field.n_cells, dtype=np.float64)
+
+        # ── 火焰层（火头状态）──
+        # 温度场硬钳在 300 °C，而各燃料的自燃点是 232–651 °C：只靠"把温度
+        # 场烧高"永远点不着第二颗。所以"火现在烧到哪里"必须显式记状态：
+        # 火花点亮火头，火头按延烧速度向周边推进，烧到的单元把燃料 key
+        # 交给燃烧模型（burning_keys，无视温度直接烧）。热量仍只由
+        # combustion 记一次账，本层不额外放热，邻域升温走温度场传导。
+        self.fire = fire.FireModel()
+        self._fire_burning_keys: Dict[int, Set[str]] = {}
+        self._cell_centers_m_cache: Optional[np.ndarray] = None
+        self._cell_centers_m_key: Tuple = ()
+        # 焰色用的离子列缓存：(元素名, comp_names 下标)，组分表变了要重算
+        self._flame_ion_col_cache: List[Tuple[str, int]] = []
+        self._flame_ion_columns_key: Tuple = ()
+        # 液相燃料按稳定 particleId 记账：流体类型 + 剩余燃料份额。
+        # 份额 = -1 表示"尚未解析"，首次燃烧扫描时按流体类型补 1/0。
+        self._fluid_type_by_id: Optional[np.ndarray] = None
+        self._liquid_fuel_fraction: Optional[np.ndarray] = None
+        self._last_vapor_moles: np.ndarray = np.zeros(
+            self.chem_field.n_cells, dtype=np.float64)
+        # 上一次收敛 RunCells 的水活度（(n_cells,)，纯水=1）。沸腾判据用
+        # a_w·P_sat = P_total 定沸点；化学步更新，热学场每帧读。
+        self._water_activity_by_cell: np.ndarray = np.ones(
+            self.chem_field.n_cells, dtype=np.float64)
+        self._warned_missing_a_h2o: bool = False
+        # 固相摩尔质量缓存（相名 → g/mol），用于温度场固体热容。
+        # 同一相名可能对应多个物质（CaO/Ca(OH)2 都是 Portlandite），
+        # 这里只影响热容的近似程度，取最后一次投放的物质。
+        self._phase_molar_mass_g: Dict[str, float] = {}
 
         # 化学组分信息（由 initialize() 填充）
         self.n_comps: int = 0
@@ -406,6 +476,51 @@ class CoupledSimulation:
             self.chem_field.n_cells, dtype=np.float64)
         self._kinetics_time_scale: float = DEFAULT_KINETICS_TIME_SCALE
 
+        # ── 单元孔隙气体薄层（扩散 + 局域氧池）──
+        # 燃烧不再从"全局一个氧标量"扣氧：每格自己的一份空气决定这格能烧多快、
+        # 还能不能烧。见 gas_transport 模块头的分工说明（薄层只管输运与供氧，
+        # 不进 PHREEQC；气泡库存仍是化学与渲染的真相源）。
+        n_dim = int(self.chem_field.n_chem_cells_per_dim)
+        edges_m = (np.asarray(self.domain_size, dtype=np.float64)
+                   / float(max(1, n_dim)) * float(CONFIG.METERS_PER_UNIT))
+        self.gas_film = gas_transport.GasFilmModel(
+            self.chem_field.n_cells, n_dim, edges_m)
+        self._gas_film_seeded = False
+
+        # ── 相变模型状态 ──
+        # 惰性分解残渣（K2MnO4 等数据库里没有对应相的产物）：只计质量和热容，
+        # 不参与溶解/平衡。真实固相产物（Pyrolusite）走 _solid_kinetics。
+        self._residue_moles: List[Dict[str, float]] = [
+            {} for _ in range(self.chem_field.n_cells)
+        ]
+        # 分解产物里进入液相的元素的待注入量（元素 → mol）。下一次化学步
+        # 在 CreateMapping 前按真实水量换算成 mol/L 注入；RunCells 不收敛时
+        # 不清零，留到下一次重试。
+        self._pending_solution_moles: List[Dict[str, float]] = [
+            {} for _ in range(self.chem_field.n_cells)
+        ]
+        # 固相分解本帧放热（W/单元）与 H2O2 分解在下一个化学间隔内的
+        # 平均放热（W/单元）。
+        self._decomposition_heat_w: np.ndarray = np.zeros(
+            self.chem_field.n_cells, dtype=np.float64)
+        self._h2o2_heat_w: np.ndarray = np.zeros(
+            self.chem_field.n_cells, dtype=np.float64)
+        # 升华吸热（W/单元）：升华焓按定义吸热，数组里存的是负值，
+        # 于是可以直接和其它放热数组相加进热学段。
+        self._sublimation_heat_w: np.ndarray = np.zeros(
+            self.chem_field.n_cells, dtype=np.float64)
+        # 本帧现象（key -> 界面文案）：升华、显色、气相化合各记一次，
+        # 每个物理帧开头清空。化学层负责判断"发生了什么"，GUI 只渲染文案。
+        self._frame_observations: Dict[str, str] = {}
+        # 上一次化学步的相变统计（分解/析出/挥发），供 GUI 读。
+        self._last_phase_transition_stats: Dict[str, float] = {
+            "h2o2_decomposed_mol": 0.0,
+            "exsolved_gas_mol": 0.0,
+            "volatilized_mol": 0.0,
+            "sublimed_mol": 0.0,
+            "phase_heat_w": 0.0,
+        }
+
     def _ensure_substance_components(self, substance) -> None:
         key = (substance.phase, substance.key)
         if key in self._registered_substances:
@@ -473,6 +588,7 @@ class CoupledSimulation:
         self._ensure_substance_components(substance)
         if not cell_moles:
             return 0.0
+        self._phase_molar_mass_g[phase_name] = float(substance.molar_mass)
 
         normalized: Dict[int, float] = {}
         for raw_cell, raw_moles in cell_moles.items():
@@ -627,6 +743,18 @@ class CoupledSimulation:
             raise ValueError(f"化学单元号越界: {cell}")
         return dict(self._gas_comp_moles[cell])
 
+    def cell_center(self, cell_id: int) -> np.ndarray:
+        """化学单元中心坐标（模拟单位，与粒子位置同一坐标系）。"""
+        cell = int(cell_id)
+        if cell < 0 or cell >= self.chem_field.n_cells:
+            raise ValueError(f"化学单元号越界: {cell}")
+        n = int(self.chem_field.n_chem_cells_per_dim)
+        ix = cell % n
+        iy = (cell // n) % n
+        iz = cell // (n * n)
+        fraction = (np.array([ix, iy, iz], dtype=np.float64) + 0.5) / float(n)
+        return self.domain_min + fraction * self.domain_size
+
     def set_gas_transfer_areas(self, cell_areas: Dict[int, float]) -> None:
         """登记每个化学单元里可见气泡的总表面积（m²），供传质使用。
 
@@ -651,27 +779,990 @@ class CoupledSimulation:
             raise ValueError(f"动力学倍率必须为正: {scale!r}")
         self._kinetics_time_scale = value
 
-    def reset_chem_clock(self) -> None:
-        """真实时间化学时钟重新起算（开始/恢复运行时调用）。
+    def set_heater(
+        self,
+        power_w: float,
+        region_fraction: float = 1.0,
+        enabled: bool = True,
+    ) -> int:
+        """设置底部加热器：功率（W）与区域（占底面积比例），返回覆盖单元数。"""
+        return self.thermal.set_heater(power_w, region_fraction, enabled)
 
-        不重置的话，暂停或启动前的那段时间会被当成一次化学时长推进去。
+    def set_vessel(
+        self,
+        mode: str = "open",
+        preset: str = "glass_jar",
+        headspace_l: Optional[float] = None,
+    ) -> VesselModel:
+        """切换容器开口/密封与耐压预设；会重置顶空库存与压力。"""
+        self.vessel = VesselModel(
+            mode=mode, preset=preset, headspace_l=headspace_l)
+        self.headspace_pressure_bar = self.vessel.last_pressure_bar
+        return self.vessel
+
+    def set_combustion(
+        self,
+        enabled: bool = True,
+        ignition_threshold_c: Optional[float] = None,
+        pyrolysis_threshold_c: Optional[float] = None,
+    ) -> combustion.CombustionModel:
+        """设置燃烧开关与点火线/热解线；None = 保持当前阈值。"""
+        self.combustion.enabled = bool(enabled)
+        if ignition_threshold_c is not None:
+            self.combustion.set_ignition_threshold(float(ignition_threshold_c))
+        if pyrolysis_threshold_c is not None:
+            self.combustion.set_pyrolysis_threshold(
+                float(pyrolysis_threshold_c))
+        return self.combustion
+
+    def set_fire(
+        self,
+        enabled: bool = True,
+        spread_speed_mm_s: Optional[float] = None,
+        reach_mm: Optional[float] = None,
+        spark_radius_mm: Optional[float] = None,
+    ) -> fire.FireModel:
+        """设置火焰蔓延开关与参数；None = 保持当前值。
+
+        GUI 用毫米口径（mm/s、mm），模型内部一律用米，换算只在这里做一次。
         """
-        self._last_chem_wall = None
+        self.fire.enabled = bool(enabled)
+        if spread_speed_mm_s is not None:
+            self.fire.set_spread_speed(float(spread_speed_mm_s) / 1000.0)
+        if reach_mm is not None:
+            self.fire.set_reach(float(reach_mm) / 1000.0)
+        if spark_radius_mm is not None:
+            self.fire.set_spark_radius(float(spark_radius_mm) / 1000.0)
+        return self.fire
+
+    def _ensure_gas_component_registered(self, component_name: str) -> None:
+        """确保燃烧产物的气相组分已登记（PHREEQC 只认注册过的气体组分）。"""
+        name = str(component_name)
+        for gas in substances.GAS_SUBSTANCES:
+            if any(comp == name for comp, _ratio in gas.gas_components):
+                self._ensure_substance_components(gas)
+                return
+        raise RuntimeError(
+            f"燃烧产物气相组分 {name!r} 没有对应的气体物质定义，"
+            f"不能写入 GAS_PHASE 库存")
+
+    def _step_thermal(self, dt: float,
+                      heat_source_w: Optional[np.ndarray] = None) -> Dict[str, float]:
+        """按物理时间推进温度场，返回本帧热学统计。
+
+        每帧在粒子→单元映射之后调用：粒子移动带来的单元水量变化会
+        立即反映到热容里。固体质量从 _solid_phase_moles × 摩尔质量缓存
+        换算，投放/溶解/析出后自动跟上，不需要额外记账。
+        """
+        n_cells = self.chem_field.n_cells
+        counts = np.asarray(self.chem_field.cell_counts, dtype=np.float64)
+        water_kg = (counts * float(self.chem_field.particle_volume)
+                    * WATER_DENSITY_KG_M3)
+        solid_kg = np.zeros(n_cells, dtype=np.float64)
+        for cell, inventory in enumerate(self._solid_phase_moles):
+            total_g = 0.0
+            for phase, moles in inventory.items():
+                mm = self._phase_molar_mass_g.get(phase)
+                if mm is not None:
+                    total_g += float(moles) * mm
+            if not total_g:
+                continue
+            solid_kg[cell] = total_g / 1000.0
+        # 分解残渣（K2MnO4 等）同样占质量和热容，不能因为不参与化学就漏掉。
+        for cell, inventory in enumerate(self._residue_moles):
+            for name, moles in inventory.items():
+                mm = self._phase_molar_mass_g.get(name)
+                if mm is not None:
+                    solid_kg[cell] += float(moles) * mm / 1000.0
+
+        result = self.thermal.step(
+            dt,
+            water_kg=water_kg,
+            solid_kg=solid_kg,
+            pressure_bar=self.headspace_pressure_bar,
+            a_water=self._water_activity_by_cell,
+            heat_source_w=heat_source_w,
+        )
+        # 本帧蒸发量留给容器模型（闭口时进顶空、开口时逸出）。
+        self._last_vapor_moles = result.vapor_moles
+        total_vapor = float(np.sum(result.vapor_moles))
+        self.vessel.add_vapor(total_vapor)
+
+        # 用含水单元的水量加权温升与平均水活度更新顶空压力（0D 模型）。
+        wet = water_kg > 0.0
+        if np.any(wet):
+            weights = water_kg[wet]
+            mean_temp = float(np.average(self.thermal.cell_temp[wet],
+                                         weights=weights))
+            mean_aw = float(np.average(self._water_activity_by_cell[wet],
+                                       weights=weights))
+        else:
+            mean_temp = float(np.mean(self.thermal.cell_temp))
+            mean_aw = 1.0
+        self.headspace_pressure_bar = self.vessel.update(mean_temp, mean_aw)
+        if self.vessel.burst and self.failure_reason is None:
+            self.failure_reason = self.vessel.burst_reason
+
+        return {
+            "temperature_max_c": float(self.thermal.cell_temp.max()),
+            "temperature_mean_c": float(self.thermal.cell_temp.mean()),
+            "evaporated_kg": float(self.thermal.evaporated_kg.sum()),
+            "boiling_cells": int(np.count_nonzero(result.boiling_cells)),
+            "temperature_limited": bool(result.hit_temperature_limit),
+            "vapor_moles": total_vapor,
+            "vessel_pressure_bar": float(self.headspace_pressure_bar),
+            "vessel_peak_pressure_bar": float(self.vessel.peak_pressure_bar),
+            "vessel_mode": "open" if self.vessel.is_open else "closed",
+            "vessel_limit_bar": (
+                None if self.vessel.is_open
+                else float(self.vessel.pressure_limit_bar)),
+            "experiment_failed": self.failure_reason is not None,
+            "failure_reason": self.failure_reason,
+        }
+
+    def _cell_centers_meters(self) -> np.ndarray:
+        """化学单元中心（米），(n_cells, 3)。域变了才重算。"""
+        n = int(self.chem_field.n_chem_cells_per_dim)
+        key = (n, tuple(np.round(self.domain_min, 9)),
+               tuple(np.round(self.domain_size, 9)))
+        if self._cell_centers_m_key == key and self._cell_centers_m_cache is not None:
+            return self._cell_centers_m_cache
+        flat = np.arange(n * n * n, dtype=np.float64)
+        frac = np.stack([flat % n, (flat // n) % n, flat // (n * n)],
+                        axis=1) + 0.5
+        frac /= float(n)
+        self._cell_centers_m_cache = (
+            self.domain_min[None, :] + frac * self.domain_size[None, :]
+        ) * float(CONFIG.METERS_PER_UNIT)
+        self._cell_centers_m_key = key
+        return self._cell_centers_m_cache
+
+    def _fire_inputs(self, dt: float) -> Optional[fire.FireInputs]:
+        """把当前粒子/单元状态打包成火焰层的一帧输入。
+
+        液相燃料按粒子逐个给（火头要在粒子之间蔓延），固相和气相燃料按
+        单元给（它们是库存不是粒子，只能以单元中心为位置）。
+        """
+        n_cells = self.chem_field.n_cells
+        ids = self._row_ids
+        if ids is None:
+            ids = np.zeros(0, dtype=np.int64)
+        positions_units = self._get_particle_positions()
+        if positions_units is None:
+            positions_units = np.zeros((0, 3), dtype=np.float64)
+        positions_units = np.asarray(positions_units, dtype=np.float64)
+        if ids.size != positions_units.shape[0]:
+            # 位置和 id 行数对不上说明物理层刚被替换，本帧不推进火焰
+            return None
+
+        cells = np.full(ids.size, -1, dtype=np.int64)
+        types = np.zeros(ids.size, dtype=np.int32)
+        fracs = np.full(ids.size, -1.0, dtype=np.float64)
+        if ids.size:
+            if self._particle_cell_ids is not None:
+                cells[:] = self._particle_cell_ids[ids]
+            if self._fluid_type_by_id is not None:
+                # 三张按 id 索引的表同生同长，扩容只能走同一个入口
+                self._ensure_solution_rows(int(ids.max()) + 1)
+                types[:] = self._fluid_type_by_id[ids]
+            if self._liquid_fuel_fraction is not None:
+                fracs[:] = self._liquid_fuel_fraction[ids]
+
+        fuel_keys = np.zeros(ids.size, dtype="<U16")
+        for type_int, spec in combustion.LIQUID_FUEL_BY_FLUID_TYPE.items():
+            fuel_keys[types == type_int] = spec.key
+        # 份额 -1 表示"还没解析过"（燃烧扫描才会补值）：按流体类型认燃料，
+        # 不能因为份额没解析就把火头挡在外面。
+        live = (fracs > 0.0) | ((fracs < 0.0) & (fuel_keys != ""))
+        keep = (cells >= 0) & (cells < n_cells) & live & (fuel_keys != "")
+
+        cell_fuel_keys: Dict[int, List[str]] = {}
+        for cell, inventory in enumerate(self._gas_comp_moles):
+            for comp, moles in inventory.items():
+                spec = combustion.GAS_FUEL_BY_COMPONENT.get(str(comp))
+                if spec is not None and float(moles) > 0.0:
+                    cell_fuel_keys.setdefault(cell, []).append(spec.key)
+        for cell, inventory in enumerate(self._solid_phase_moles):
+            for phase_name, moles in inventory.items():
+                spec = combustion.SOLID_FUEL_BY_PHASE.get(str(phase_name))
+                if spec is not None and float(moles) > 0.0:
+                    cell_fuel_keys.setdefault(cell, []).append(spec.key)
+
+        n_dim = int(self.chem_field.n_chem_cells_per_dim)
+        cell_size_m = float(np.max(self.domain_size)) / float(n_dim) \
+            * float(CONFIG.METERS_PER_UNIT)
+        # 罐里还有游离氧才算"有氧可烧"；但黑火药/硝糖这类燃料自己带氧化剂，
+        # 空气烧干了火也不该灭——只要燃料颗粒旁边还锁着化合氧。少了这一条，
+        # 密闭罐里的黑火药会在顶空氧吃干后凭空熄灭。
+        oxygen_ready = bool(self.vessel.is_open
+                            or self.vessel.available_oxygen_moles() > 0.0)
+        if not oxygen_ready:
+            for cell in cell_fuel_keys:
+                if oxidizer_ledger.available_o2((
+                        self._solid_phase_moles[cell],
+                        self._residue_moles[cell])) > 0.0:
+                    oxygen_ready = True
+                    break
+        return fire.FireInputs(
+            dt_s=float(dt),
+            ids=ids[keep].astype(np.int64, copy=False),
+            positions_m=positions_units[keep] * float(CONFIG.METERS_PER_UNIT),
+            cells=cells[keep].astype(np.int32, copy=False),
+            fuel_keys=fuel_keys[keep],
+            cell_temps_c=self.thermal.cell_temp,
+            cell_fuel_keys=cell_fuel_keys,
+            cell_centers_m=self._cell_centers_meters(),
+            cell_size_m=cell_size_m,
+            oxygen_ready=bool(self.vessel.is_open
+                              or self.vessel.available_oxygen_moles() > 0.0),
+        )
+
+    def spark_at(self, position_units, radius_mm: Optional[float] = None) -> Dict:
+        """在点击处（模拟单位，与粒子位置同坐标系）打一个火花。
+
+        明火直接点燃半径内的燃料，不看温度场 —— 25 °C 的乙醇也被点着，
+        这就是酒精灯的工作方式。半径缺省用面板上设的"火花半径"。
+        """
+        inputs = self._fire_inputs(0.0)
+        if inputs is None:
+            raise RuntimeError("物理层还没就绪，无法打火花")
+        if radius_mm is not None:
+            self.fire.set_spark_radius(float(radius_mm) / 1000.0)
+        center_m = (np.asarray(position_units, dtype=np.float64).reshape(3)
+                    * float(CONFIG.METERS_PER_UNIT))
+        result = self.fire.spark(inputs, center_m)
+        return {
+            "particles_ignited": int(result.particles),
+            "cells_ignited": int(result.cells),
+            "fuel_keys": list(result.fuel_keys),
+            "spark_radius_mm": float(self.fire.spark_radius_m) * 1000.0,
+        }
+
+    # ------------------------------------------------------------------
+    # 单元孔隙气体薄层：播种空气、通大气判定、每帧输运、按单元扣氧
+    # ------------------------------------------------------------------
+    WATER_SEALS_AIR_L = 1.0e-12
+
+    def _seed_gas_film_air(self) -> None:
+        """第一次推进时给每个有气空间的单元铺一层氧。
+
+        只播一次：之后气空间变大（水蒸发/流走）腾出的空间，敞口杯由通大气
+        边界弛豫补回，密闭内部保持原有氧——这才是"密闭罐头的氧会被烧光"、
+        "水底下的火自己灭"的正确方向。
+
+        开口容器：空气无限，每格直接按空气含氧量铺。
+        密封容器：孔隙气顶和容器顶空是**同一份空气**的两个视图，不能各存一份。
+        所以这层氧不是白撒的，而是从顶空那份氧里按体积比例搬过来的：孔隙气空间
+        占多少体积就拿多少份额，剩下的留在顶空由顶空里的火直接用。曾经先按空气
+        量硬撒一遍再从顶空扣，孔隙体积比顶空大时扣过头会把顶空氧清零——于是
+        密闭罐里的甲烷明明有氧却点不着。
+        """
+        if self._gas_film_seeded:
+            return
+        water_l = self._chem_cell_water_liters()
+        temp_c = self.thermal.cell_temp
+        air_per_cell = [
+            gas_transport.atmospheric_o2_moles(
+                self.gas_film.gas_volume_l(float(water_l[cell])),
+                float(temp_c[cell]))
+            for cell in range(self.gas_film.n_cells)]
+        pore_capacity = float(sum(air_per_cell))
+        head_capacity = gas_transport.atmospheric_o2_moles(
+            float(self.vessel.headspace_l),
+            float(self.vessel.last_temperature_c))
+        if self.vessel.is_open:
+            fraction = 1.0
+            moved = 0.0
+        else:
+            available = self.vessel.available_oxygen_moles()
+            total_capacity = pore_capacity + head_capacity
+            # 同一份空气按体积分：孔隙与顶空谁的气空间大谁多拿。注意这隐含
+            # "顶空体积 + 孔隙体积 = 容器里全部气空间"，两者口径不一致时
+            # （例如域 4 L 却设了 0.3 L 顶空）氧会被摊薄，这是口径问题不是模型问题。
+            fraction = (available / total_capacity
+                        if total_capacity > 0.0 else 0.0)
+            moved = min(available, pore_capacity * fraction)
+        for cell in range(self.gas_film.n_cells):
+            moles = air_per_cell[cell] * fraction
+            if moles > 0.0:
+                self.gas_film.add(cell, "O2(g)", moles)
+        self._gas_film_seeded = True
+        if not self.vessel.is_open and moved > 0.0:
+            self.vessel.consume_oxygen(moved)
+
+    def _gas_exposed_mask(self, water_l: np.ndarray) -> np.ndarray:
+        """该单元上方有没有水封住：从顶往下扫，一旦某层含水，其下全部失连。
+
+        固体不算封堵——粉末堆的颗粒之间本来就是连通的孔隙，黑火药摊在桌面上
+        当然能烧；只有水会真的把气堵死（这也是水下火焰自灭的原因）。
+        """
+        n = int(self.chem_field.n_chem_cells_per_dim)
+        stride = n * n
+        exposed = np.ones(self.gas_film.n_cells, dtype=bool)
+        sealed_column = np.zeros(stride, dtype=bool)
+        for z in range(n - 1, -1, -1):
+            layer = slice(z * stride, (z + 1) * stride)
+            exposed[layer] = ~sealed_column
+            wet = np.asarray(water_l[layer], dtype=np.float64) > self.WATER_SEALS_AIR_L
+            sealed_column = sealed_column | wet
+        return exposed
+
+    def _step_gas_transport(self, dt: float) -> Dict[str, float]:
+        """推进薄层：分解放的氧先摊开，再让燃烧去取（顺序见 step()）。"""
+        self._seed_gas_film_air()
+        if not self.gas_film.enabled:
+            return {"gas_diffused_mol": 0.0, "gas_vented_mol": 0.0}
+        water_l = self._chem_cell_water_liters()
+        # 密封罐：薄层与顶空是同一罐空气，氧的交换目标取顶空的实际氧分压。
+        # 敞口杯传 None，薄层自己钉在空气值上（无限空气，不用向谁要）。
+        o2_target_fraction: Optional[float] = None
+        if not self.vessel.is_open:
+            dry = self.vessel.gas_composition()
+            total_dry = float(sum(dry.values()))
+            o2_target_fraction = (
+                float(dry.get("O2", 0.0)) / total_dry if total_dry > 0.0 else 0.0)
+        vent_sink: Dict[str, float] = {}
+        stats = self.gas_film.step(
+            float(dt), water_l, self._gas_exposed_mask(water_l),
+            self.thermal.cell_temp, vent_sink,
+            atmosphere_open=bool(self.vessel.is_open),
+            o2_target_fraction=o2_target_fraction)
+        for name, moles in vent_sink.items():
+            # add_gas 自己分辨开口（记排气）与密封（进顶空），这里不改口径。
+            self.vessel.add_gas({str(name): float(moles)})
+        # 密封罐补进薄层的氧得从顶空扣——不扣就是无中生有。扣不干净的那点
+        # 记在 o2_unpaid_mol 里亮出来（顶空快见底时才会出现，量级 < 一格空气）。
+        intake = float(stats.get("o2_intake_mol", 0.0))
+        if intake > 0.0:
+            taken = self.vessel.consume_oxygen(intake)
+            stats["o2_unpaid_mol"] = max(0.0, intake - float(taken))
+        return stats
+
+    def _cell_oxygen_states(self, cells, needs: Optional[Dict[int, float]] = None
+                            ) -> Dict[int, gas_transport.CellOxygen]:
+        """给有燃料的单元各准备一份 CellOxygen（现成氧 + 氧分压 + 化合氧）。
+
+        `needs[cell]` 是该格燃料按化学计量要的氧量，用来判断"氧化剂够不够把
+        这格燃料全氧化"——够就按接触还原给满速（粉末磨在一起就是直接接触，
+        不该被气相分压掐死），不够就按比例折减。不传就一律给满速。
+        """
+        self._seed_gas_film_air()
+        water_l = self._chem_cell_water_liters()
+        temp_c = self.thermal.cell_temp
+        states: Dict[int, gas_transport.CellOxygen] = {}
+        for raw_cell in cells:
+            cell = int(raw_cell)
+            bubble = float(self._gas_comp_moles[cell].get("O2(g)", 0.0))
+            state = self.gas_film.oxygen_state(
+                cell, float(water_l[cell]), float(temp_c[cell]), bubble)
+            solid_o2 = oxidizer_ledger.available_o2((
+                self._solid_phase_moles[cell], self._residue_moles[cell]))
+            state.solid_o2_moles = solid_o2
+            if solid_o2 > 0.0:
+                # 本格空气之外还有化合氧可烧，燃烧上限要一起算
+                state.moles += solid_o2
+                need = float((needs or {}).get(cell, 0.0))
+                contact = 1.0 if need <= 0.0 else min(1.0, solid_o2 / need)
+                # 氧分压取"空气这条路"与"接触还原这条路"里更强的那条
+                state.mole_fraction = max(state.mole_fraction, contact)
+            states[cell] = state
+        return states
+
+    def _take_cell_oxygen(self, cell: int, moles: float) -> float:
+        """按单元扣氧：先扣薄层，再扣气泡库存，最后才夺固体氧化剂的化合氧。
+
+        这个顺序就是真实顺序：火焰先吃身边的游离氧（快），游离氧断了才去夺
+        晶格里的氧（慢，且要把氧化剂变成登记过的残渣）。返回扣不到的差额。
+        """
+        cell = int(cell)
+        want = max(0.0, float(moles))
+        if want <= 0.0:
+            return 0.0
+        taken = self.gas_film.take_oxygen(cell, want)
+        remaining = want - taken
+        if remaining > 1.0e-15:
+            inventory = self._gas_comp_moles[cell]
+            have = float(inventory.get("O2(g)", 0.0))
+            use = min(have, remaining)
+            if use > 0.0:
+                left = have - use
+                if left <= 1.0e-15:
+                    inventory.pop("O2(g)", None)
+                else:
+                    inventory["O2(g)"] = left
+                taken += use
+                remaining -= use
+        if remaining > 1.0e-15:
+            # 夺固体氧化剂的氧：就地扣减并生成残渣，氧化剂不会凭空消失。
+            bill = oxidizer_ledger.withdraw(remaining, (
+                self._solid_phase_moles[cell], self._residue_moles[cell]))
+            if bill.o2_moles > 0.0:
+                for _, _, residue_phase, residue_moles in bill.consumed:
+                    self._add_solid_product(cell, residue_phase, residue_moles)
+                self._oxidizer_o2_used_mol += bill.o2_moles
+                self._oxidizer_heat_w[cell] = (
+                    float(self._oxidizer_heat_w[cell]) + bill.heat_j)
+                taken += bill.o2_moles
+                remaining -= bill.o2_moles
+        return max(0.0, remaining)
+
+    def _take_cell_gas(self, cell: int, name: str, moles: float) -> float:
+        """按单元扣一种游离气体：先扣孔隙薄层，再扣本格气泡库存。返回实扣摩尔数。
+
+        顺序和 _take_cell_oxygen 一样（薄的先扣，因为它就是身边那层气），差别是
+        它不问固体氧化剂——Cl2/NH3/HCl 没有在晶格里的另一本账，扣不到就是真没有。
+        """
+        cell = int(cell)
+        target = str(name)
+        want = max(0.0, float(moles))
+        if want <= 0.0:
+            return 0.0
+        taken = 0.0
+        for inventory in (self.gas_film.species_moles[cell],
+                          self._gas_comp_moles[cell]):
+            remaining = want - taken
+            if remaining <= 1.0e-15:
+                break
+            have = float(inventory.get(target, 0.0))
+            use = min(have, remaining)
+            if use <= 0.0:
+                continue
+            left = have - use
+            if left <= 1.0e-15:
+                inventory.pop(target, None)
+            else:
+                inventory[target] = left
+            taken += use
+        return taken
+
+    def _step_gas_combinations(self, dt: float) -> Dict[str, object]:
+        """气-气化合：同一格里撞上的两种气体变成第三种东西（放热、出烟）。
+
+        跑在输运之后、燃烧之前：刚扩散进本格的 NH3 与 HCl 要当帧成烟，刚生成的
+        HCl 也要在这一帧被邻格扩散过来的氨看见。浓度口径用**孔隙气体积**而不是
+        水量（气相反应发生在气相里），体积与扣账口径都和 gas_transport 同一个数。
+
+        只处理单元侧（薄层 + 气泡）。顶空是 0-D 单格，它自己那层的化合等于
+        "整罐空气立即混匀"，在顶空里做白烟看不到烟带，所以不做。
+        HCl 生成在水下时先进薄层，它溶回水的那一步由 phase_transitions 的
+        HCl 挥发/吸收通路处理，本层不重复扣。
+        """
+        n_cells = self.chem_field.n_cells
+        self._gas_combination_heat_w = np.zeros(n_cells, dtype=np.float64)
+        stats: Dict[str, object] = {
+            "gas_combination_mol": 0.0,
+            "gas_combination_heat_w": 0.0,
+            "gas_combination_cells": 0,
+            "smoke_extent_mol": 0.0,
+            "gas_combination_channels": {},
+        }
+        dt = float(dt)
+        if not math.isfinite(dt) or dt <= 0.0:
+            return stats
+        water_l = self._chem_cell_water_liters()
+        temps = self.thermal.cell_temp
+        touched = 0
+        for cell in range(n_cells):
+            film = self.gas_film.species_moles[cell]
+            if not gas_combination.may_react(film):
+                continue
+            bubbles = self._gas_comp_moles[cell]
+            pooled: Dict[str, float] = dict(film)
+            for gas_name, moles in bubbles.items():
+                pooled[str(gas_name)] = (
+                    float(pooled.get(str(gas_name), 0.0)) + float(moles))
+            results = gas_combination.step_cell(
+                pooled, self.gas_film.gas_volume_l(water_l[cell]),
+                float(temps[cell]), dt)
+            if not results:
+                continue
+            touched += 1
+            for result in results:
+                spec = gas_combination.COMBINATIONS[result.key]
+                # 实扣到的摩尔数可能少于纹据（薄层和气泡的总和就是 pooled，
+                # 正常恰好相等；不等只说明有别的路径同帧动过这两本账），
+                # 那就按实扣比例产物，绝不产出扣不上的那部分。
+                scale = 1.0
+                for gas_name, want in result.consumed:
+                    got = self._take_cell_gas(cell, gas_name, want)
+                    if want > 0.0:
+                        scale = min(scale, got / want)
+                if scale <= 0.0:
+                    continue
+                for gas_name, made in result.gas_products:
+                    self._add_gas_product(
+                        cell, gas_name, made * scale, water_l[cell])
+                for phase_name, made in result.smoke_products:
+                    self._add_solid_product(cell, phase_name, made * scale)
+                extent = result.extent_mol * scale
+                heat_w = result.heat_j * scale / dt
+                self._gas_combination_heat_w[cell] = (
+                    float(self._gas_combination_heat_w[cell]) + heat_w)
+                stats["gas_combination_mol"] = (
+                    float(stats["gas_combination_mol"]) + extent)
+                stats["gas_combination_channels"][spec.key] = (
+                    float(stats["gas_combination_channels"].get(spec.key, 0.0))
+                    + extent)
+                if spec.smoke:
+                    stats["smoke_extent_mol"] = (
+                        float(stats["smoke_extent_mol"]) + extent)
+                # 扣账成功才报现象；多格同通道只留一条（渲染只需要"本帧发生过"）。
+                self._frame_observations["combination_" + spec.key] = spec.label
+        stats["gas_combination_cells"] = touched
+        stats["gas_combination_heat_w"] = float(
+            np.sum(self._gas_combination_heat_w))
+        return stats
+
+    def _step_fire(self, dt: float) -> Dict[str, object]:
+        """按物理时间推进火头：延烧、熄灭，并产出本帧 burning_keys。
+
+        必须在 _step_combustion 之前调用：燃烧模型要靠这份 key 清单
+        知道"哪些单元的火已经烧到了"，从而无视 300 °C 上限直接烧。
+        """
+        stats: Dict[str, object] = {
+            "fire_enabled": bool(self.fire.enabled and self.combustion.enabled),
+            "burning_particles": 0,
+            "burning_cells": 0,
+            "newly_ignited_particles": 0,
+            "newly_ignited_cells": 0,
+            "extinguished_particles": 0,
+            "extinguished_cells": 0,
+            "oxygen_starved": False,
+        }
+        self._fire_burning_keys = {}
+        if not (self.fire.enabled and self.combustion.enabled):
+            return stats
+        inputs = self._fire_inputs(dt)
+        if inputs is None:
+            return stats
+        result = self.fire.step(inputs)
+        self._fire_burning_keys = result.burning_keys_by_cell
+        stats.update({
+            "burning_particles": int(result.burning_particles),
+            "burning_cells": len(result.burning_cells),
+            "newly_ignited_particles": int(result.newly_ignited_particles.size),
+            "newly_ignited_cells": len(result.newly_ignited_cells),
+            "extinguished_particles": int(result.extinguished_particles),
+            "extinguished_cells": int(result.extinguished_cells),
+            "oxygen_starved": bool(result.oxygen_starved),
+        })
+        return stats
+
+    def _flame_ion_columns(self) -> List[Tuple[str, int]]:
+        """焰色要读的离子列 [(元素, comp_names 下标)]，组分表变了才重算。"""
+        key = tuple(self.comp_names)
+        if self._flame_ion_columns_key != key:
+            self._flame_ion_col_cache = [
+                (name, self.comp_names.index(name))
+                for name in fire.FLAME_EMISSIONS
+                if name in self.comp_names]
+            self._flame_ion_columns_key = key
+        return self._flame_ion_col_cache
+
+    def get_particle_flame_rgb(self) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+        """引擎行序的火焰颜色与掩码：((N,3) 0..1, (N,) 是否在烧)。
+
+        颜色由"燃料本色 + 单元预热程度（黑体色温）+ 该粒子里的焰色反应
+        离子"三样合成（见 fire.flame_rgb）。没在烧的粒子颜色无意义，
+        调用方按掩码取用。
+        """
+        ids = self._row_ids
+        if ids is None or ids.size == 0:
+            return None
+        burning = self.fire.burning_mask(ids)
+        colors = np.zeros((ids.size, 3), dtype=np.float64)
+        if not np.any(burning):
+            return colors, burning
+
+        types = self._fluid_type_by_id[ids] if self._fluid_type_by_id is not None \
+            else np.zeros(ids.size, dtype=np.int32)
+        cells = self._particle_cell_ids[ids] if self._particle_cell_ids is not None \
+            else np.full(ids.size, -1, dtype=np.int32)
+        solutions = self._particle_solutions
+        ion_cols = self._flame_ion_columns()
+        for row in np.flatnonzero(burning):
+            spec = combustion.LIQUID_FUEL_BY_FLUID_TYPE.get(int(types[row]))
+            cell = int(cells[row])
+            if spec is None or not 0 <= cell < self.chem_field.n_cells:
+                continue
+            emissions = None
+            if solutions is not None and ion_cols:
+                emissions = {
+                    name: float(solutions[ids[row], col])
+                    for name, col in ion_cols}
+            colors[row] = fire.flame_rgb(
+                spec, float(self.thermal.cell_temp[cell]), emissions)
+        return colors, burning
+
+    def get_solid_flame_rgb(self, cells, substance_keys):
+        """静止固体晶粒的火焰色与在烧掩码（两者按晶粒顺序对齐输入）。
+
+        静止晶粒不在引擎的流体行里，火头对固相是按化学单元记账的，所以
+        这里按"该晶粒所在单元里这种燃料已被火头烧到"判定；焰色只看燃料
+        本色和单元温度（固相没有自己的溶液，离子焰色无从谈起）。
+        """
+        cells = np.asarray(cells, dtype=np.int64).reshape(-1)
+        keys = np.asarray(substance_keys, dtype="<U16").reshape(-1)
+        colors = np.zeros((cells.size, 3), dtype=np.float64)
+        burning = np.zeros(cells.size, dtype=bool)
+        n_cells = int(self.chem_field.n_cells)
+        for index in range(cells.size):
+            cell = int(cells[index])
+            key = str(keys[index])
+            if not 0 <= cell < n_cells:
+                continue
+            if key not in self._fire_burning_keys.get(cell, ()):
+                continue
+            spec = combustion.FUELS.get(key)
+            if spec is None:
+                continue
+            burning[index] = True
+            colors[index] = fire.flame_rgb(
+                spec, float(self.thermal.cell_temp[cell]))
+        return colors, burning
+
+    def _step_combustion(self, dt: float) -> Dict[str, float]:
+        """按物理时间推进燃烧/热解，返回本帧燃烧统计。
+
+        燃料来源三路：
+          - 气相：_gas_comp_moles 里的可燃组分（H2/CH4/H2S/NH3，气泡库存）；
+          - 固相：_solid_phase_moles 里的 Sulfur / C（动力学库存）；
+          - 液相：按稳定 particleId 记录的燃料粒子剩余份额。
+        密封容器的顶空可燃气体由 CombustionModel 单独处理（LFL/UFL 判据）。
+
+        放热经 heat_source_w 交给温度场；单元燃烧产物留在气泡库存里继续
+        参与化学（例如 SO2 溶解），水蒸气与顶空产物直接进容器模型。
+        爆燃（燃烧速率/升压速率超阈）按"烧杯碎裂"记入 failure_reason。
+        """
+        n_cells = self.chem_field.n_cells
+        stats: Dict[str, float] = {
+            "combustion_enabled": bool(self.combustion.enabled),
+            "combustion_burned_mol": 0.0,
+            "pyrolysis_burned_mol": 0.0,
+            "combustion_heat_w": 0.0,
+            "combustion_active_cells": 0,
+            "o2_consumed_mol": 0.0,
+            # 本帧从固体氧化剂晶格里夺走的氧（J 与 mol），黑火药/硝糖的命脉
+            "o2_from_solid_mol": 0.0,
+            "oxidizer_heat_w": 0.0,
+            "deflagration": False,
+            "deflagration_reason": None,
+            # 本帧各燃料的消耗速率 {中文名: mol/s}，GUI 用它显示"谁在烧"。
+            "combustion_fuel_rates": {},
+        }
+        self._combustion_heat_w = np.zeros(n_cells, dtype=np.float64)
+        # 夺氧账本按帧归零：_take_cell_oxygen 往里累加本帧的焦耳与摩尔数
+        self._oxidizer_heat_w = np.zeros(n_cells, dtype=np.float64)
+        self._oxidizer_o2_used_mol = 0.0
+        if not self.combustion.enabled:
+            return stats
+        dt = float(dt)
+        if not math.isfinite(dt) or dt <= 0.0:
+            return stats
+
+        cell_fuel_moles: Dict[int, Dict[str, float]] = {}
+
+        # ── 气相燃料（单元气泡库存）──
+        for cell, inventory in enumerate(self._gas_comp_moles):
+            for comp, moles in inventory.items():
+                spec = combustion.GAS_FUEL_BY_COMPONENT.get(str(comp))
+                if spec is None or moles <= 0.0:
+                    continue
+                cell_fuel_moles.setdefault(cell, {})[spec.key] = float(moles)
+
+        # ── 固相燃料（动力学库存）──
+        for cell, inventory in enumerate(self._solid_phase_moles):
+            for phase, moles in inventory.items():
+                spec = combustion.SOLID_FUEL_BY_PHASE.get(str(phase))
+                if spec is None or moles <= 0.0:
+                    continue
+                cell_fuel_moles.setdefault(cell, {})[spec.key] = float(moles)
+
+        # ── 液相燃料（按 particleId 的剩余份额）──
+        liquid_targets: Dict[
+            int, Dict[str, Tuple[combustion.FuelSpec, np.ndarray, float]]] = {}
+        ids = self._row_ids
+        if (ids is not None and ids.size > 0
+                and self._particle_cell_ids is not None):
+            self._ensure_solution_rows(int(ids.max()) + 1)
+            cells = self._particle_cell_ids[ids]
+            types = self._fluid_type_by_id[ids]
+            fracs = np.array(
+                self._liquid_fuel_fraction[ids], dtype=np.float64, copy=True)
+            unknown = fracs < 0.0
+            if np.any(unknown):
+                unk_ids = ids[unknown]
+                unk_types = types[unknown]
+                resolved = np.zeros(unk_ids.size, dtype=np.float64)
+                for type_int in combustion.LIQUID_FUEL_BY_FLUID_TYPE:
+                    resolved[unk_types == type_int] = 1.0
+                self._liquid_fuel_fraction[unk_ids] = resolved
+                fracs[unknown] = resolved
+            valid = (cells >= 0) & (cells < n_cells) & (fracs > 0.0)
+            if np.any(valid):
+                volume = float(self.chem_field.particle_volume)
+                for type_int, spec in combustion.LIQUID_FUEL_BY_FLUID_TYPE.items():
+                    mask = valid & (types == type_int)
+                    if not np.any(mask):
+                        continue
+                    mpp = spec.moles_per_particle(volume)
+                    v_ids = ids[mask]
+                    v_cells = cells[mask]
+                    v_fracs = fracs[mask]
+                    for cell in np.unique(v_cells):
+                        sel = v_cells == cell
+                        frac_sum = float(np.sum(v_fracs[sel]))
+                        if frac_sum <= 0.0:
+                            continue
+                        cell_key = int(cell)
+                        fuels = cell_fuel_moles.setdefault(cell_key, {})
+                        fuels[spec.key] = (
+                            fuels.get(spec.key, 0.0) + frac_sum * mpp)
+                        liquid_targets.setdefault(cell_key, {})[spec.key] = (
+                            spec, v_ids[sel], frac_sum)
+
+        # 每格自己的氧：孔隙薄层 + 气泡库存 + 固体氧化剂的化合氧。摩尔数封顶
+        # "还能烧多少"，摩尔分数决定"烧得多快"——这就是缺氧自灭与火靠氧爬的
+        # 机制入口。needs 是化学计量需氧量，用来判断氧化剂够不够喂饱这格燃料。
+        needs: Dict[int, float] = {}
+        for cell, fuels in cell_fuel_moles.items():
+            demand = 0.0
+            for key, moles in fuels.items():
+                spec = combustion.FUELS.get(str(key))
+                if spec is not None:
+                    demand += float(moles) * float(spec.o2_per_mol)
+            needs[cell] = demand
+        cell_o2 = (self._cell_oxygen_states(cell_fuel_moles.keys(), needs)
+                   if self.gas_film.enabled else None)
+
+        result = self.combustion.step(
+            dt,
+            self.thermal.cell_temp,
+            cell_fuel_moles,
+            headspace_moles=self.vessel.gas_composition(),
+            vessel_open=self.vessel.is_open,
+            available_oxygen_mol=self.vessel.available_oxygen_moles(),
+            headspace_temperature_c=float(self.vessel.last_temperature_c),
+            headspace_pressure_bar=float(self.headspace_pressure_bar),
+            # 火头已经烧到的单元无视温度直接烧（温度场钳在 300 °C，
+            # 等不到自燃点）；不在清单里的燃料仍按原来的温度判据点火。
+            burning_keys=self._fire_burning_keys,
+            cell_o2=cell_o2,
+        )
+
+        stats["combustion_burned_mol"] = float(result.combustion_moles)
+        stats["pyrolysis_burned_mol"] = float(result.pyrolysis_moles)
+        stats["o2_consumed_mol"] = float(result.o2_consumed_mol)
+        stats["combustion_active_cells"] = int(result.active_cells)
+        stats["deflagration"] = bool(result.deflagration)
+        stats["deflagration_reason"] = result.deflagration_reason
+
+        # ── 扣减三路燃料库存 ──
+        exhausted: List[int] = []
+        burned_by_fuel: Dict[str, float] = {}
+        for cell, amounts in result.fuel_burned.items():
+            for key, raw_amount in amounts.items():
+                spec = combustion.FUELS[str(key)]
+                amount = float(raw_amount)
+                if amount <= 0.0:
+                    continue
+                burned_by_fuel[spec.name] = (
+                    burned_by_fuel.get(spec.name, 0.0) + amount)
+                if spec.phase == combustion.PHASE_GAS:
+                    inventory = self._gas_comp_moles[cell]
+                    have = float(inventory.get(spec.component, 0.0))
+                    left = max(0.0, have - amount)
+                    if left <= 1.0e-14:
+                        inventory.pop(spec.component, None)
+                    else:
+                        inventory[spec.component] = left
+                    if cell not in self._gas_kinetic_cells:
+                        # 必须重建 GAS_PHASE 块：否则下一次 RunCells 后
+                        # GetGasCompMoles 会把烧掉的气体"复活"进 Python 库存。
+                        self._pending_gas_cells.add(cell)
+                    if not inventory:
+                        self._gas_phase_assignment[cell] = -1
+                elif spec.phase == combustion.PHASE_SOLID:
+                    phase = spec.phase_name
+                    have = float(self._solid_phase_moles[cell].get(phase, 0.0))
+                    left = max(0.0, have - amount)
+                    state = self._solid_kinetics[cell].get(phase)
+                    if state is not None:
+                        state.moles = min(float(state.moles), left)
+                    if left <= 1.0e-14:
+                        self._solid_phase_moles[cell].pop(phase, None)
+                        self._solid_kinetics[cell].pop(phase, None)
+                    else:
+                        self._solid_phase_moles[cell][phase] = left
+                else:
+                    target = liquid_targets.get(cell, {}).get(str(key))
+                    if target is None:
+                        raise RuntimeError(
+                            f"单元 {cell} 的液相燃料 {key!r} 不在本帧燃料清单里，"
+                            "不能扣减（内部状态不一致）")
+                    spec_l, target_ids, frac_sum = target
+                    mpp = spec_l.moles_per_particle(
+                        float(self.chem_field.particle_volume))
+                    capacity = frac_sum * mpp
+                    scale = (0.0 if capacity <= 0.0
+                             else max(0.0, 1.0 - amount / capacity))
+                    self._liquid_fuel_fraction[target_ids] *= scale
+                    burned_out = target_ids[
+                        self._liquid_fuel_fraction[target_ids] <= 1.0e-6]
+                    if burned_out.size:
+                        exhausted.extend(int(i) for i in burned_out)
+
+        if exhausted:
+            done = np.asarray(sorted(set(exhausted)), dtype=np.int64)
+            # 烧尽的燃料粒子变回中性水（液体类型 1）：位置/速度不变，
+            # 化学浓度重置为水基线，物理层身份表同步改类型。
+            self.seed_particle_chemistry(done, 1)
+            pusher = getattr(self.mesh_system, "set_fluid_types_by_pid", None)
+            if pusher is not None:
+                pusher(done.astype(np.int32),
+                       np.full(done.size, 1, dtype=np.int32))
+
+        # ── 产物的去向：单元气泡继续参与化学，顶空产物直接进容器 ──
+        product_component = {
+            "CO2": "CO2(g)", "SO2": "SO2(g)",
+            "N2": "N2(g)", "CH4": "CH4(g)",
+        }
+        for cell, products in result.cell_gas_products.items():
+            for name, raw_moles in products.items():
+                moles = float(raw_moles)
+                if moles <= 0.0:
+                    continue
+                comp = product_component.get(str(name))
+                if comp is None:
+                    raise RuntimeError(
+                        f"燃烧产物 {name!r} 没有对应的气相组分名")
+                self._ensure_gas_component_registered(comp)
+                inventory = self._gas_comp_moles[cell]
+                inventory[comp] = float(inventory.get(comp, 0.0)) + moles
+                if cell not in self._gas_kinetic_cells:
+                    self._pending_gas_cells.add(cell)
+        for raw_moles in result.cell_water_vapor_mol.values():
+            self.vessel.add_vapor(float(raw_moles))
+        for name, raw_moles in result.headspace_gas_products.items():
+            self.vessel.add_gas({str(name): float(raw_moles)})
+        self.vessel.add_vapor(float(result.headspace_water_vapor_mol))
+
+        # 热解残炭计入固相库存（C 相），后续可继续按固体燃料燃烧。
+        if result.cell_char_mol:
+            char_substance = substances.substance_by_key("c_s")
+            self._ensure_substance_components(char_substance)
+            char_params = substances.solid_kinetics("c_s")
+            for cell, raw_moles in result.cell_char_mol.items():
+                char_moles = float(raw_moles)
+                if char_moles <= 0.0:
+                    continue
+                self._solid_phase_moles[cell]["C"] = (
+                    float(self._solid_phase_moles[cell].get("C", 0.0))
+                    + char_moles)
+                previous = self._solid_kinetics[cell].get("C")
+                self._solid_kinetics[cell]["C"] = kinetics.add_grains(
+                    previous, char_moles, char_substance.molar_mass,
+                    char_params.density_kg_m3, 1)
+
+        # ── 金属等燃料的固体氧化物产物 ──
+        # 相名能在库里解析就用真实固相（会继续溶解/反应），否则退化成残渣。
+        for cell, products in result.cell_solid_products.items():
+            for name, raw_moles in products.items():
+                moles = float(raw_moles)
+                if moles > 0.0:
+                    self._add_solid_product(int(cell), str(name), moles)
+
+        # ── 耗氧与顶空燃料扣减 ──
+        # 分两路记账：从本格孔隙/气泡取的氧扣在单元侧，剩下的才是问顶空要的。
+        local_used = result.o2_consumed_by_cell or {}
+        charged_local = float(sum(local_used.values()))
+        for cell, raw_moles in local_used.items():
+            self._take_cell_oxygen(int(cell), float(raw_moles))
+        # 燃烧层只说"这格要多少氧"，真正从哪儿拿由 _take_cell_oxygen 决定：
+        # 先薄层、再气泡，最后才夺固体的化合氧。所以这两条账要按实拿拆开，
+        # 不能把夺了晶格氧的那部分也算成"来自孔隙空气"。
+        stats["o2_from_solid_mol"] = float(self._oxidizer_o2_used_mol)
+        stats["o2_from_pore_mol"] = charged_local - stats["o2_from_solid_mol"]
+        requested_o2 = float(result.o2_consumed_mol) - charged_local
+        o2_taken = self.vessel.consume_oxygen(requested_o2)
+        if math.isfinite(requested_o2) and o2_taken + 1.0e-12 < requested_o2:
+            raise RuntimeError(
+                f"燃烧耗氧 {requested_o2:.3e} mol 超过顶空可用氧 "
+                f"{o2_taken:.3e} mol（燃烧模型应按可用氧自限）")
+        for name, raw_moles in result.headspace_burned.items():
+            self.vessel.consume_gas(str(name), float(raw_moles))
+            spec = combustion.GAS_FUEL_BY_NAME.get(str(name))
+            amount = float(raw_moles)
+            if spec is not None and amount > 0.0:
+                burned_by_fuel[spec.name] = (
+                    burned_by_fuel.get(spec.name, 0.0) + amount)
+
+        # ── 放热进入温度场 ──
+        heat_w = np.asarray(
+            result.heat_j_by_cell, dtype=np.float64) / dt
+        if result.headspace_heat_j > 0.0:
+            # 顶空火焰的热量经杯壁传给水体：按单元水量分配；没有水就丢弃。
+            counts = np.asarray(self.chem_field.cell_counts, dtype=np.float64)
+            total = float(np.sum(counts))
+            if total > 0.0:
+                heat_w = heat_w + (
+                    float(result.headspace_heat_j) / dt * counts / total)
+        self._combustion_heat_w = heat_w
+        stats["combustion_heat_w"] = float(np.sum(heat_w))
+        # 夺氧这一步的焓单独入账：KNO3 把氧交给燃料要吸 124.8 kJ/mol，
+        # 所以硝酸钾推进剂比在纯氧里烧得凉——这份成本不在燃料的 ΔHc 里。
+        # _take_cell_oxygen 累加的是本帧焦耳，这里换算成功率。
+        self._oxidizer_heat_w = self._oxidizer_heat_w / dt
+        stats["oxidizer_heat_w"] = float(np.sum(self._oxidizer_heat_w))
+        stats["combustion_fuel_rates"] = {
+            name: moles / dt
+            for name, moles in burned_by_fuel.items() if moles > 0.0}
+
+        if result.deflagration and self.failure_reason is None:
+            self.vessel.burst = True
+            self.vessel.burst_pressure_bar = float(self.headspace_pressure_bar)
+            self.vessel.burst_reason = result.deflagration_reason
+            self.failure_reason = f"烧杯碎裂：{result.deflagration_reason}"
+
+        return stats
+
+    def _push_particle_temperatures(self) -> None:
+        """把单元温度按稳定 particleId 下发给物理层（Boussinesq 浮力用）。
+
+        旧 CPU 后端没有粒子温度字段，直接跳过；Taichi 后端按 pid 写
+        device 字段。行号每帧被 counting_sort 打乱，不能用行号。
+        """
+        pusher = getattr(
+            self.mesh_system, "set_particle_temperatures_by_pid", None)
+        if pusher is None:
+            return
+        ids = self._row_ids
+        if ids is None or ids.size == 0 or self._particle_cell_ids is None:
+            return
+        cells = self._particle_cell_ids[ids]
+        temps = self.thermal.particle_temperatures(cells)
+        pusher(ids, temps)
+
+    def reset_chem_clock(self) -> None:
+        """物理时间累加器重新起算（开始/恢复运行时调用）。
+
+        暂停期间物理步不跑，本来就不会累计；这里清零是为了让恢复后的
+        第一次化学步只拿到恢复之后的那几个物理步。
+        """
+        self._physics_time_since_chem = 0.0
 
     def _arm_real_time_chem_step(self) -> Optional[float]:
-        """自动模式：把 chem_dt 改成"距上次化学步的墙钟间隔"，返回本次时间戳。
+        """自动模式：把 chem_dt 改成"距上次化学步累计的物理时间"。
 
-        时间戳先取、后提交（_last_chem_wall 只在化学步真的跑成之后才更新），
-        这样化学步失败/被跳过时不会把那段真实时间白白丢掉。
+        只读累加器、不在这里清零：化学步失败时累计时间必须保留到下一次
+        成功的化学步，否则这段时间里的物理演化就丢了。
         """
         if not self.chem_real_time:
             return None
-        now = time.monotonic()
-        if self._last_chem_wall is not None:
-            # 上限 2 s：单步真实间隔只会因为卡顿/暂停/挂起而变大，超过 2 s
-            # 已经不是"正常一帧"，截住避免一次性把化学推几分钟。
-            self.chem_dt = min(max(now - self._last_chem_wall, 1.0e-6), 2.0)
-        return now
+        # 上限 2 s：化学步连续失败或长时间没有可算单元时，累加器会一直涨；
+        # 截住避免一次化学步把几分钟的物理演化压成一个巨大的 dt。
+        self.chem_dt = min(max(self._physics_time_since_chem, 1.0e-6), 2.0)
+        return self.chem_dt
 
     def relocate_gas_inventory(self, transfers) -> None:
         """把气泡随上浮迁移的气体库存从一个化学单元搬到另一个。
@@ -718,6 +1809,9 @@ class CoupledSimulation:
         cell = int(cell_id)
         if cell < 0 or cell >= self.chem_field.n_cells:
             return
+        # 气泡破散的位置就是"气体离开液相"的位置：开口容器排到环境，
+        # 密封容器进入顶空（决定后续压力与爆裂判定）。
+        self.vessel.add_gas(components)
         inventory = self._gas_comp_moles[cell]
         for raw_name, raw_moles in components.items():
             name = str(raw_name)
@@ -1006,6 +2100,11 @@ class CoupledSimulation:
             # 在"已有粒子时才 initialize"的路径上（重启/先点粒子再开始）会紧接着
             # 写 _particle_cell_ids[ids]，早返回会留下 None 直接 TypeError。
             self._particle_cell_ids = np.full(n_rows, -1, dtype=np.int32)
+            # 液相燃料身份表同生同长（见函数末尾的生长分支）。
+            grow_to = max(n_rows, 8)
+            self._fluid_type_by_id = np.full(grow_to, -1, dtype=np.int32)
+            self._liquid_fuel_fraction = np.full(
+                grow_to, -1.0, dtype=np.float64)
             _chem_logger.debug("创建粒子溶液数组: (%d, %d)", n_rows, comps)
             return
 
@@ -1062,6 +2161,27 @@ class CoupledSimulation:
                 keep = min(old_ids.shape[0], n_rows)
                 cell_ids[:keep] = old_ids[:keep]
             self._particle_cell_ids = cell_ids
+
+        # 液相燃料身份表与化学行同步生长；新行一律"未解析"（-1），
+        # 由 seed_particle_chemistry 或首次燃烧扫描按真实流体类型填值。
+        if (self._fluid_type_by_id is None
+                or self._fluid_type_by_id.shape[0] < n_rows):
+            old_types = self._fluid_type_by_id
+            old_fracs = self._liquid_fuel_fraction
+            if old_types is not None and old_fracs is None:
+                raise RuntimeError(
+                    "燃料身份表状态不一致：_fluid_type_by_id 已存在但 "
+                    "_liquid_fuel_fraction 缺失（二者必须同生同长）")
+            grow_to = max(
+                n_rows, 8 if old_types is None else old_types.shape[0] * 2)
+            types = np.full(grow_to, -1, dtype=np.int32)
+            fracs = np.full(grow_to, -1.0, dtype=np.float64)
+            if old_types is not None:
+                keep = min(old_types.shape[0], grow_to)
+                types[:keep] = old_types[:keep]
+                fracs[:keep] = old_fracs[:keep]
+            self._fluid_type_by_id = types
+            self._liquid_fuel_fraction = fracs
 
     def seed_particle_chemistry(self, particle_ids: Iterable[int],
                                 fluid_type: int,
@@ -1120,6 +2240,11 @@ class CoupledSimulation:
         self._ensure_solution_rows(int(ids.max()) + 1)
         self._particle_solutions[ids, :] = values
         self._particle_solution_ready[ids] = True
+        # 液相燃料身份：新播种的粒子按流体类型登记；非燃料份额记 0。
+        self._fluid_type_by_id[ids] = int(fluid_type)
+        self._liquid_fuel_fraction[ids] = (
+            1.0 if int(fluid_type) in combustion.LIQUID_FUEL_BY_FLUID_TYPE
+            else 0.0)
 
         _chem_logger.info(
             "按 particleId 播种 %d 个粒子（流体类型 %s，浓度 %s mol/L）: %s",
@@ -1344,6 +2469,37 @@ class CoupledSimulation:
             self.domain_min[0], self.domain_max[0],
             self.domain_min[1], self.domain_max[1],
             self.domain_min[2], self.domain_max[2])
+        self._rebuild_thermal_for_domain()
+
+    def _rebuild_thermal_for_domain(self) -> None:
+        """按物理米制重建温度场，并保留当前加热器设置。
+
+        ThermalField 的单元体积、环境散热面积、玻璃壁热容都由
+        domain_size 推导。domain 是模拟单位（1 unit = 0.1 m），必须乘
+        METERS_PER_UNIT；否则 8×12×8 cm 的烧杯会被当成 0.8×1.2×0.8 m，
+        散热面积大 100 倍（≈154 W/K），5 kW 加热也到不了 100°C。
+        """
+        old = getattr(self, "thermal", None)
+        ambient = float(old.ambient_c) if old is not None else 25.0
+        domain_m = tuple(
+            float(v) * float(CONFIG.METERS_PER_UNIT) for v in self.domain_size)
+        self.thermal = ThermalField(
+            n_cells_per_dim=int(self.chem_field.n_chem_cells_per_dim),
+            domain_size=domain_m,
+            ambient_c=ambient,
+        )
+        if (old is not None and old.heater_power_w > 0.0
+                and np.any(old.heater_mask)):
+            self.thermal.set_heater(
+                float(old.heater_power_w),
+                float(old.heater_region_fraction),
+                True)
+        _chem_logger.info(
+            "温度场已按物理尺寸重建: %.3f×%.3f×%.3f m，"
+            "基础热容 %.4g J/K（含玻璃壁 %.4g J/K）",
+            domain_m[0], domain_m[1], domain_m[2],
+            self.thermal.base_capacity_j_k * self.thermal.n_cells,
+            self.thermal.vessel_wall_capacity_j_k)
 
     def _get_particle_positions(self) -> np.ndarray:
         """
@@ -1691,8 +2847,550 @@ class CoupledSimulation:
         设成这个真实水体积，SelectedOutput 的 mass_H2O 就是真实 kg。
         """
         counts = np.asarray(self.chem_field.cell_counts, dtype=np.float64)
-        return (counts * float(self.chem_field.particle_volume)
-                * WATER_DENSITY_KG_M3)
+        water_l = (counts * float(self.chem_field.particle_volume)
+                   * WATER_DENSITY_KG_M3)
+        # 沸腾蒸发掉的水不再参与化学：按蒸发比例缩小单元水体积。
+        # 热学场还没跑过（water_kg 全 0）时 evaporation_fraction 返回 0，
+        # 不影响初始化/单元测试里的纯化学路径。
+        return water_l * (1.0 - self.thermal.evaporation_fraction())
+
+    # ------------------------------------------------------------------
+    # 相变：固相热分解 / H2O2 催化 / 气体析出 / 挥发
+    # ------------------------------------------------------------------
+
+    def _consume_solid(self, cell: int, phase_name: str, moles: float) -> None:
+        """从固相库存里扣掉 decomposition 消耗的摩尔数（含动力学状态）。"""
+        cell = int(cell)
+        amount = max(0.0, float(moles))
+        if amount <= 0.0:
+            return
+        inventory = self._solid_phase_moles[cell]
+        state = self._solid_kinetics[cell].get(phase_name)
+        if state is not None:
+            state.moles = max(0.0, float(state.moles) - amount)
+            if state.moles <= 1.0e-14:
+                state.moles = 0.0
+                self._solid_kinetics[cell].pop(phase_name, None)
+                inventory.pop(phase_name, None)
+                return
+            inventory[phase_name] = state.moles
+            return
+        left = max(0.0, float(inventory.get(phase_name, 0.0)) - amount)
+        if left <= 1.0e-14:
+            inventory.pop(phase_name, None)
+        else:
+            inventory[phase_name] = left
+
+    def _add_solid_product(self, cell: int, phase_name: str,
+                           moles: float) -> None:
+        """把分解产生的真实固相（如 Pyrolusite）加入动力学库存。"""
+        amount = float(moles)
+        if amount <= 0.0:
+            return
+        substance = substances.solid_substance_for_phase(phase_name)
+        if substance is None:
+            self._add_residue(cell, phase_name, amount)
+            return
+        params = substances.solid_kinetics(substance.key)
+        self._phase_molar_mass_g[phase_name] = float(substance.molar_mass)
+        previous = self._solid_kinetics[cell].get(phase_name)
+        existing = float(self._solid_phase_moles[cell].get(phase_name, 0.0))
+        if previous is None and existing > 0.0:
+            previous = kinetics.add_grains(
+                None, existing, substance.molar_mass,
+                params.density_kg_m3, 1)
+        state = kinetics.add_grains(
+            previous, amount, substance.molar_mass,
+            params.density_kg_m3, 1)
+        self._solid_kinetics[cell][phase_name] = state
+        self._solid_phase_moles[cell][phase_name] = float(state.moles)
+
+    def _add_residue(self, cell: int, name: str, moles: float) -> None:
+        """分解残渣（数据库没有对应相）只计质量与热容。"""
+        amount = float(moles)
+        if amount <= 0.0:
+            return
+        inventory = self._residue_moles[int(cell)]
+        inventory[name] = float(inventory.get(name, 0.0)) + amount
+        if name not in self._phase_molar_mass_g:
+            mass = phase.RESIDUE_MOLAR_MASS_G.get(name)
+            if mass is not None:
+                self._phase_molar_mass_g[name] = float(mass)
+
+    def _add_gas_product(self, cell: int, gas_name: str,
+                         moles: float, water_l: float) -> None:
+        """分解/析出产生的气体：一律先落在**本格**的孔隙气体薄层里。
+
+        为什么不直接记进容器顶空：KNO3/KMnO4/KClO4 分解出来的氧本来就是在这格
+        固体旁边诞生的，直接进顶空等于让它瞬间越过火头逃掉——黑火药因此永远
+        得不到自己供的氧。落进薄层后由输运层决定去向：本格的火先吃掉，吃不完
+        的再扩散/被敞口边界交还顶空（密封罐里则留在罐内）。这一改同时让
+        "水下制氧、导管导出"这类场景有了正确的空间起点。
+        """
+        amount = float(moles)
+        if amount <= 0.0:
+            return
+        cell = int(cell)
+        name = str(gas_name)
+        if water_l > 1.0e-12 and name in kinetics.GAS_KINETIC_COMPONENTS:
+            # 水下的 CO2/O2 有 Python 侧的气液传质路径：进气泡库存，让 PHREEQC
+            # 那侧的气泡平衡照常看得见它（燃烧侧也能从气泡里取氧，见
+            # _cell_oxygen_states），不另存一份进薄层，免得同一份氧被数两遍。
+            inventory = self._gas_comp_moles[cell]
+            inventory[name] = float(inventory.get(name, 0.0)) + amount
+            self._gas_kinetic_cells.add(cell)
+            return
+        self.gas_film.add(cell, name, amount)
+
+    def _add_pending_solution_moles(self, cell: int, element: str,
+                                    moles: float) -> None:
+        amount = float(moles)
+        if amount <= 0.0:
+            return
+        pending = self._pending_solution_moles[int(cell)]
+        pending[str(element)] = float(pending.get(str(element), 0.0)) + amount
+
+    def _apply_pending_solution_moles(self, cell_conc: np.ndarray):
+        """把分解产物中的溶解元素注入浓度场；返回 (新场, 已应用单元)。"""
+        applied: List[int] = []
+        if not any(self._pending_solution_moles):
+            return cell_conc, applied
+        result = cell_conc.copy()
+        comp_index = {name: i for i, name in enumerate(self.comp_names)}
+        water_l = self._chem_cell_water_liters()
+        for cell, elements in enumerate(self._pending_solution_moles):
+            if not elements:
+                continue
+            if water_l[cell] <= 1.0e-12:
+                # 单元暂时无水：元素留到水回来再注入，绝不按 1e-12 L 记账。
+                continue
+            vol_l = float(water_l[cell])
+            for element, moles in elements.items():
+                col = comp_index.get(element)
+                if col is None:
+                    raise RuntimeError(
+                        f"分解产物元素 {element!r} 不在 PHREEQC 组分里 "
+                        f"({self.comp_names})；拒绝静默丢弃这部分溶解量")
+                result[cell, col] += float(moles) / vol_l
+            applied.append(cell)
+        return result, applied
+
+    def _clear_pending_solution_moles(self, cells: Iterable[int]) -> None:
+        for cell in cells:
+            self._pending_solution_moles[int(cell)] = {}
+
+    def _step_decompositions(self, dt: float) -> Dict[str, float]:
+        """按物理时间推进固相热分解，返回本帧统计。
+
+        一级 Arrhenius 速率；湿单元与干单元走不同产物。产物分四路：
+          - 气体 → 单元气泡库存（干单元直接进顶空）；
+          - 真实固相（Pyrolusite）→ 动力学库存；
+          - 惰性残渣（K2MnO4）→ _residue_moles；
+          - 溶解元素（KOH）→ 待下一次化学步注入。
+        """
+        n_cells = self.chem_field.n_cells
+        self._decomposition_heat_w = np.zeros(n_cells, dtype=np.float64)
+        stats = {"decomposition_mol": 0.0, "decomposition_cells": 0}
+        dt = float(dt)
+        if not math.isfinite(dt) or dt <= 0.0:
+            return stats
+        water_l = self._chem_cell_water_liters()
+        touched_cells = 0
+        for cell in range(n_cells):
+            inventory = self._solid_phase_moles[cell]
+            if not inventory:
+                continue
+            temp_c = float(self.thermal.cell_temp[cell])
+            if not math.isfinite(temp_c):
+                continue
+            wet = water_l[cell] > 1.0e-12
+            cell_touched = False
+            for phase_name, moles in list(inventory.items()):
+                substance = substances.solid_substance_for_phase(phase_name)
+                if substance is None:
+                    continue
+                spec = phase.decomposition_for(substance.key)
+                if spec is None:
+                    continue
+                decomposed = phase.decomposed_moles(
+                    spec, moles, temp_c, dt)
+                if decomposed <= 0.0:
+                    continue
+                self._consume_solid(cell, phase_name, decomposed)
+                products = spec.wet if wet else spec.dry
+                for gas_name, ratio in products.gas:
+                    self._add_gas_product(
+                        cell, gas_name, decomposed * ratio, water_l[cell])
+                for solid_phase, ratio in products.solids:
+                    self._add_solid_product(
+                        cell, solid_phase, decomposed * ratio)
+                for residue_name, ratio in products.residue:
+                    self._add_residue(cell, residue_name, decomposed * ratio)
+                for element, ratio in products.solution_elements:
+                    self._add_pending_solution_moles(
+                        cell, element, decomposed * ratio)
+                if products.vapor_mol:
+                    self.vessel.add_vapor(decomposed * products.vapor_mol)
+                if spec.heat_j_mol:
+                    self._decomposition_heat_w[cell] += (
+                        decomposed * spec.heat_j_mol / dt)
+                stats["decomposition_mol"] += decomposed
+                cell_touched = True
+            if cell_touched:
+                touched_cells += 1
+        stats["decomposition_cells"] = touched_cells
+        return stats
+
+    def _apply_phase_transitions(
+        self,
+        new_conc: np.ndarray,
+        dt: float,
+        significant_cells_mask: np.ndarray,
+    ) -> Dict[str, float]:
+        """化学步收敛后：H2O2 催化分解、CO2 析出、HCl/乙醇/醋酸挥发、
+        固体升华，最后判一遍显色反应并把现象报给界面。
+
+        直接改写 new_conc（随后广播回粒子），气体进单元库存/顶空。
+        """
+        stats = {
+            "h2o2_decomposed_mol": 0.0,
+            "exsolved_gas_mol": 0.0,
+            "volatilized_mol": 0.0,
+            "sublimed_mol": 0.0,
+            "phase_heat_w": 0.0,
+        }
+        n_cells = self.chem_field.n_cells
+        self._h2o2_heat_w = np.zeros(n_cells, dtype=np.float64)
+        self._sublimation_heat_w = np.zeros(n_cells, dtype=np.float64)
+        dt = float(dt)
+        if not math.isfinite(dt) or dt <= 0.0:
+            self._last_phase_transition_stats = stats
+            return stats
+        cells = np.flatnonzero(significant_cells_mask)
+        if cells.size == 0:
+            self._last_phase_transition_stats = stats
+            return stats
+
+        water_l = self._chem_cell_water_liters()
+        water_kg = self._cell_water_mass_map()
+        if water_kg is not None and water_kg.shape[0] != n_cells:
+            water_kg = None
+        matrix, headings = self._selected_output_matrix()
+        headings = headings or []
+        heading_index = {str(h): i for i, h in enumerate(headings)}
+        comp_index = {name: i for i, name in enumerate(self.comp_names)}
+
+        def _species(name: str) -> Optional[np.ndarray]:
+            prefix = "m_" + str(name) + "("
+            col = next(
+                (i for i, h in enumerate(headings)
+                 if str(h).startswith(prefix)), None)
+            if matrix is None or col is None:
+                return None
+            vals = np.array(matrix[:, col], dtype=np.float64, copy=True)
+            vals[~significant_cells_mask] = np.nan
+            return vals
+
+        def _kgw(cell: int) -> float:
+            if water_kg is not None and np.isfinite(water_kg[cell]):
+                return max(0.0, float(water_kg[cell]))
+            return max(0.0, float(water_l[cell]))
+
+        # ── H2O2 催化分解 ──
+        peroxide_col = comp_index.get("Peroxide")
+        if peroxide_col is not None:
+            mno4_vals = _species("MnO4-")
+            heat_j_by_cell = np.zeros(n_cells, dtype=np.float64)
+            for cell in cells:
+                cell = int(cell)
+                vol_l = float(water_l[cell])
+                if vol_l <= 1.0e-12:
+                    continue
+                moles = max(0.0, float(new_conc[cell, peroxide_col])) * vol_l
+                if moles <= 0.0:
+                    continue
+                catalysts: Dict[str, float] = {}
+                if (mno4_vals is not None
+                        and np.isfinite(mno4_vals[cell])):
+                    catalysts["MnO4-"] = max(0.0, float(mno4_vals[cell]))
+                for solid_name in ("KMnO4", "Pyrolusite"):
+                    solid_moles = float(
+                        self._solid_phase_moles[cell].get(solid_name, 0.0))
+                    if solid_moles > 0.0:
+                        catalysts[solid_name] = solid_moles / vol_l
+                if not catalysts:
+                    continue
+                decomposed = phase.h2o2_decomposed_moles(
+                    moles, float(self.thermal.cell_temp[cell]),
+                    catalysts, dt)
+                if decomposed <= 0.0:
+                    continue
+                new_conc[cell, peroxide_col] = max(
+                    0.0,
+                    float(new_conc[cell, peroxide_col]) - decomposed / vol_l)
+                self._add_gas_product(
+                    cell, "O2(g)", decomposed * phase.H2O2_O2_PER_MOL, vol_l)
+                heat_j = decomposed * phase.H2O2_HEAT_J_MOL
+                heat_j_by_cell[cell] += heat_j
+                stats["h2o2_decomposed_mol"] += decomposed
+            positive = heat_j_by_cell > 0.0
+            self._h2o2_heat_w[positive] = heat_j_by_cell[positive] / dt
+            stats["phase_heat_w"] = float(np.sum(heat_j_by_cell) / dt)
+
+        # ── CO2 析出 ──
+        co2_vals = _species("CO2")
+        cl_vals = _species("Cl-")
+        carbon_col = comp_index.get("C")
+        oxygen_col = comp_index.get("O")
+        if (co2_vals is not None and carbon_col is not None
+                and oxygen_col is not None):
+            for cell in cells:
+                cell = int(cell)
+                vol_l = float(water_l[cell])
+                if vol_l <= 1.0e-12 or not np.isfinite(co2_vals[cell]):
+                    continue
+                m_co2 = max(0.0, float(co2_vals[cell]))
+                if m_co2 <= 0.0:
+                    continue
+                temp_c = float(self.thermal.cell_temp[cell])
+                p_head = (
+                    phase.ATMOSPHERIC_CO2_PARTIAL_BAR
+                    if self.vessel.is_open
+                    else phase.headspace_partial_pressure_bar(
+                        self.vessel, "CO2(g)", temp_c))
+                chloride = (max(0.0, float(cl_vals[cell]))
+                            if cl_vals is not None
+                            and np.isfinite(cl_vals[cell]) else 0.0)
+                c_bulk = m_co2 * _kgw(cell) / vol_l
+                exsolved = phase.co2_exsolution_moles(
+                    c_bulk, vol_l, temp_c, p_head, chloride, dt)
+                # 按元素库存封顶：m_CO2 与元素总量来自两次不同口径的读数，
+                # 水量不一致时 m×kgw 可能略大于单元里真实存在的 C/O。
+                available_c = max(
+                    0.0, float(new_conc[cell, carbon_col])) * vol_l
+                available_o = max(
+                    0.0, float(new_conc[cell, oxygen_col])) * vol_l
+                exsolved = min(exsolved, available_c, 0.5 * available_o)
+                if exsolved <= 0.0:
+                    continue
+                new_conc[cell, carbon_col] = max(
+                    0.0,
+                    float(new_conc[cell, carbon_col]) - exsolved / vol_l)
+                new_conc[cell, oxygen_col] = max(
+                    0.0,
+                    float(new_conc[cell, oxygen_col]) - 2.0 * exsolved / vol_l)
+                self._add_gas_product(cell, "CO2(g)", exsolved, vol_l)
+                stats["exsolved_gas_mol"] += exsolved
+
+        # ── 挥发组分 ──
+        ph_vals = (
+            np.array(matrix[:, heading_index["pH"]], dtype=np.float64)
+            if matrix is not None and "pH" in heading_index else None)
+        h_col = comp_index.get("H")
+        cl_col = comp_index.get("Cl")
+
+        def _volatilize(
+            cell: int,
+            spec: "phase.VolatileSpec",
+            molality: float,
+            amount_mol: float,
+            removal: Dict[int, float],
+        ) -> float:
+            vol_l = float(water_l[cell])
+            if amount_mol <= 0.0 or vol_l <= 1.0e-12:
+                return 0.0
+            # 按元素库存封顶（m×kgw 与元素总量口径不完全一致）。
+            available = vol_l * min(
+                max(0.0, float(new_conc[cell, col])) / ratio
+                for col, ratio in removal.items() if ratio > 0.0)
+            amount_mol = min(float(amount_mol), available)
+            if amount_mol <= 0.0:
+                return 0.0
+            p_eq = phase.volatile_partial_pressure_bar(
+                spec, molality, float(self.thermal.cell_temp[cell]))
+            p_head = phase.headspace_partial_pressure_bar(
+                self.vessel, spec.gas_name,
+                float(self.thermal.cell_temp[cell]))
+            moved = phase.volatile_transfer_moles(
+                amount_mol, p_eq, p_head, dt, spec)
+            if moved <= 0.0:
+                return 0.0
+            for col, ratio in removal.items():
+                new_conc[cell, col] = max(
+                    0.0,
+                    float(new_conc[cell, col]) - moved * ratio / vol_l)
+            self.vessel.add_gas({spec.gas_name: moved})
+            stats["volatilized_mol"] += moved
+            return moved
+
+        # HCl：用总 Cl 乘酸度门控近似未解离 HCl；浓盐酸才显著挥发。
+        hcl_spec = phase.VOLATILE_SPECS["HCl"]
+        if (cl_vals is not None and ph_vals is not None
+                and h_col is not None and cl_col is not None):
+            for cell in cells:
+                cell = int(cell)
+                if not np.isfinite(ph_vals[cell]) or not np.isfinite(
+                        cl_vals[cell]):
+                    continue
+                chloride = max(0.0, float(cl_vals[cell]))
+                if chloride <= 0.0:
+                    continue
+                m_h = 10.0 ** (-float(ph_vals[cell]))
+                gate = m_h / (m_h + 0.01)
+                effective = chloride * gate
+                if effective <= 0.0:
+                    continue
+                _volatilize(
+                    cell, hcl_spec, effective,
+                    effective * _kgw(cell),
+                    {h_col: 1.0, cl_col: 1.0})
+
+        ethanol_spec = phase.VOLATILE_SPECS["Ethanol"]
+        ethanol_col = comp_index.get("Ethanol")
+        ethanol_vals = _species("Ethanol")
+        if ethanol_col is not None and ethanol_vals is not None:
+            for cell in cells:
+                cell = int(cell)
+                if not np.isfinite(ethanol_vals[cell]):
+                    continue
+                molality = max(0.0, float(ethanol_vals[cell]))
+                _volatilize(
+                    cell, ethanol_spec, molality,
+                    molality * _kgw(cell), {ethanol_col: 1.0})
+
+        acetate_spec = phase.VOLATILE_SPECS["Acetate"]
+        acetate_col = comp_index.get("Acetate")
+        acetate_vals = _species("HAcetate")
+        if (acetate_col is not None and acetate_vals is not None
+                and h_col is not None):
+            for cell in cells:
+                cell = int(cell)
+                if not np.isfinite(acetate_vals[cell]):
+                    continue
+                molality = max(0.0, float(acetate_vals[cell]))
+                _volatilize(
+                    cell, acetate_spec, molality,
+                    molality * _kgw(cell),
+                    {acetate_col: 1.0, h_col: 1.0})
+
+        # —— 溶解气体挥发（亨利定律）——
+        # SO2：读亚硫酸的未电离形态 m_SO2(aq)（合并库 S(IV)），酸性越强
+        # SO2(aq) 占比越高、挥发越猛；每摩尔 SO2 带走 1 摩尔 S。
+        so2_spec = phase.VOLATILE_SPECS["SO2"]
+        so2_col = comp_index.get("S")
+        so2_vals = _species("SO2")
+        if so2_col is not None and so2_vals is not None:
+            for cell in cells:
+                cell = int(cell)
+                if not np.isfinite(so2_vals[cell]):
+                    continue
+                molality = max(0.0, float(so2_vals[cell]))
+                _volatilize(
+                    cell, so2_spec, molality,
+                    molality * _kgw(cell), {so2_col: 1.0})
+
+        # NH3：只读去质子化的 m_NH3(aq)（不是总 N），碱性才跑氨味；
+        # 每摩尔 NH3 带走 1 摩尔 N，质子平衡交给下一步 PHREEQC 重新分配。
+        nh3_spec = phase.VOLATILE_SPECS["NH3"]
+        n_col = comp_index.get("N")
+        nh3_vals = _species("NH3")
+        if n_col is not None and nh3_vals is not None:
+            for cell in cells:
+                cell = int(cell)
+                if not np.isfinite(nh3_vals[cell]):
+                    continue
+                molality = max(0.0, float(nh3_vals[cell]))
+                _volatilize(
+                    cell, nh3_spec, molality,
+                    molality * _kgw(cell), {n_col: 1.0})
+
+        # I2：读单质碘水 m_I2(aq)（合并库 I(0)），每摩尔 I2 带走 2 摩尔 I
+        # （removal 比例=2，封顶口径按元素库存自动成立）。
+        i2_spec = phase.VOLATILE_SPECS["I2"]
+        i_col = comp_index.get("I")
+        i2_vals = _species("I2")
+        if i_col is not None and i2_vals is not None:
+            for cell in cells:
+                cell = int(cell)
+                if not np.isfinite(i2_vals[cell]):
+                    continue
+                molality = max(0.0, float(i2_vals[cell]))
+                _volatilize(
+                    cell, i2_spec, molality,
+                    molality * _kgw(cell), {i_col: 2.0})
+
+        # —— 固体直接升华（碘）：固相库存 → 本格孔隙气体 ——
+        # 只有固相库存动得了，PHREEQC 那边由 _consume_solid 的既有通路跟上。
+        # 完全被水淹没的格子跳过：固体表面没有气相可升华，碘进水溶液走
+        # 上面那条亨利挥发。
+        for phase_name, spec in phase.SUBLIMATION_SPECS.items():
+            solid_moles = [float(self._solid_phase_moles[c].get(phase_name, 0.0))
+                           for c in cells]
+            if not any(solid_moles):
+                continue
+            for cell in cells:
+                cell = int(cell)
+                amount = float(self._solid_phase_moles[cell].get(phase_name, 0.0))
+                if amount <= 0.0:
+                    continue
+                temp_c = float(self.thermal.cell_temp[cell])
+                gas_l = self.gas_film.gas_volume_l(float(water_l[cell]))
+                if gas_l <= 1.0e-12:
+                    continue
+                moved = phase.sublimation_transfer_moles(
+                    amount, temp_c,
+                    phase.headspace_partial_pressure_bar(
+                        self.vessel, spec.gas_name, temp_c),
+                    dt, spec)
+                if moved <= 0.0:
+                    continue
+                self._consume_solid(cell, phase_name, moved)
+                self._add_gas_product(cell, spec.gas_name, moved,
+                                      float(water_l[cell]))
+                # 升华焓吸热：数组里存负值，热学段按"放热为正"直接相加。
+                self._sublimation_heat_w[cell] = (
+                    float(self._sublimation_heat_w[cell])
+                    - moved * float(spec.delta_h_sub_j_mol) / dt)
+                stats["sublimed_mol"] += moved
+                if spec.observation:
+                    self._frame_observations[
+                        "sublimation_" + spec.key] = spec.observation
+
+        # —— 显色反应：只观察，不动任何库存 ——
+        self._report_colour_reactions(cells, _species)
+
+        # 升华吸热并入相变热统计（H2O2 那份上面已经按原口径给过了）
+        stats["phase_heat_w"] += float(self._sublimation_heat_w.sum())
+        self._last_phase_transition_stats = stats
+        return stats
+
+    def _report_colour_reactions(self, cells, species_getter) -> None:
+        """按 substances.COLOUR_REACTIONS 逐格判显色，命中一条就停。
+
+        表序即优先级，且只报一条：一格里看得见的是"最灵敏的那一种"颜色，
+        把"变蓝"和"碘水黄褐"叠在一起报等于没判断。显色不改库存，所以没有
+        质量账要平；`aq_species` 为空的规则只看固相共存（固体直接接触）。
+        """
+        for rule in substances.COLOUR_REACTIONS:
+            molal = None
+            if rule.aq_species:
+                molal = species_getter(rule.aq_species)
+                if molal is None:
+                    continue
+            required = tuple(p for p in (rule.solid_phase,
+                                         rule.also_solid_phase) if p)
+            for cell in cells:
+                cell = int(cell)
+                if molal is not None:
+                    if (not np.isfinite(molal[cell])
+                            or float(molal[cell])
+                            < float(rule.min_molality_mol_kgw)):
+                        continue
+                if any(float(self._solid_phase_moles[cell].get(name, 0.0))
+                       <= 0.0 for name in required):
+                    continue
+                self._frame_observations[rule.key] = rule.label
+                return
 
     # ------------------------------------------------------------------
     # 动力学注入（溶解 / 气液传质）
@@ -1708,24 +3406,23 @@ class CoupledSimulation:
 
         Returns:
             (new_cell_conc, records)
-            records = {"solids": [(cell, phase, mol)], "gases": [(cell, comp, mol)]}
+            records = {
+                "solids": [(cell, phase, mol)],
+                "gases": [(cell, comp, mol)],
+                "precipitates": [(cell, phase, mol, is_new)],
+            }
             只有 RunCells 收敛后才允许调用 _commit_kinetic_injections；
-            失败重试时这些元素并没有真正进入溶液，库存不能扣。
+            失败重试时这些元素并没有真正进出溶液，库存不能改。
 
         速率反馈来自**上一次**收敛的 SelectedOutput：
           - 固相用该相的 SI 刹住接近饱和的溶解；
           - 气体用 m_CO2 / m_O2 作为液侧本体浓度。
         第一次化学步还没有 SI，按 Ω=0（纯水）处理。
         """
-        records = {"solids": [], "gases": []}
+        records = {"solids": [], "gases": [], "precipitates": []}
         cells = np.flatnonzero(significant_cells_mask)
         if cells.size == 0:
             return cell_conc, records
-        has_solids = any(self._solid_kinetics[int(c)] for c in cells)
-        gas_cells = [int(c) for c in cells if int(c) in self._gas_kinetic_cells]
-        if not has_solids and not gas_cells:
-            return cell_conc, records
-
         dt_kin = float(dt) * float(self._kinetics_time_scale)
         if not np.isfinite(dt_kin) or dt_kin <= 0.0:
             return cell_conc, records
@@ -1753,6 +3450,19 @@ class CoupledSimulation:
             text = str(h)
             if text.lower().startswith("si_"):
                 si_columns[text[3:]] = i
+        # 每个相的 SI 只取一次；下面按单元循环时直接复用。
+        # 否则 1000 单元 × 20 相 = 每化学步 2 万次数组拷贝。
+        si_arrays = {name: _values(col) for name, col in si_columns.items()}
+
+        has_solids = any(self._solid_kinetics[int(c)] for c in cells)
+        gas_cells = [int(c) for c in cells if int(c) in self._gas_kinetic_cells]
+        # 没有晶种也可能析出：只要有一个相的 SI 超过成核阈值就要进循环。
+        nucleation_possible = any(
+            arr is not None
+            and np.any(arr[cells] > kinetics.NUCLEATION_SI_THRESHOLD)
+            for arr in si_arrays.values())
+        if not has_solids and not gas_cells and not nucleation_possible:
+            return cell_conc, records
 
         def _species_values(name: str) -> Optional[np.ndarray]:
             prefix = "m_" + str(name) + "("
@@ -1778,12 +3488,30 @@ class CoupledSimulation:
                         "拒绝静默丢弃这部分溶解量。")
                 result[cell, col] += float(moles) * float(count) / vol_l
 
+        def _available_moles(cell: int, elements) -> float:
+            """本单元当前还能析出多少摩尔（按最紧缺的溶解元素算）。
+
+            直接用 result 里的元素总量，而不是上一次 SelectedOutput 的
+            物种浓度：同一化学步里先析出的相已经把 result 改小了，后一个
+            相必须看到这个变化，否则多相共沉淀会把某种元素压成负数。
+            """
+            vol_l = max(float(water_l[cell]), 1e-12)
+            available = float("inf")
+            for elem, count in elements.items():
+                count = float(count)
+                if count <= 0.0:
+                    continue
+                col = comp_index.get(elem)
+                if col is None:
+                    continue
+                available = min(
+                    available, max(float(result[cell, col]), 0.0) * vol_l / count)
+            return 0.0 if available == float("inf") else max(0.0, available)
+
         # ── 固相溶解 ──
         for cell in cells:
             cell = int(cell)
             states = self._solid_kinetics[cell]
-            if not states:
-                continue
             ph = (float(ph_values[cell])
                   if ph_values is not None and np.isfinite(ph_values[cell])
                   else 7.0)
@@ -1798,8 +3526,7 @@ class CoupledSimulation:
                     raise RuntimeError(
                         f"相名 {phase_name!r} 找不到物质定义，无法按化学式注入")
                 params = substances.solid_kinetics(substance.key)
-                si_col = si_columns.get(phase_name)
-                si_vals = _values(si_col) if si_col is not None else None
+                si_vals = si_arrays.get(phase_name)
                 si = (float(si_vals[cell])
                       if si_vals is not None and np.isfinite(si_vals[cell])
                       else None)
@@ -1818,13 +3545,83 @@ class CoupledSimulation:
                     kd_m_s=params.kd_m_s,
                     solubility_mol_l=params.solubility_mol_l,
                     rate_constant_mol_m2_s=params.rate_constant_mol_m2_s,
+                    temperature_c=float(self.thermal.cell_temp[cell]),
+                    arrhenius_ea_j_mol=params.arrhenius_ea_j_mol,
                 )
-                if dissolved <= 0.0:
-                    continue
                 elements = substances.aqueous_elements_for_phase(phase_name)
-                _inject(cell, elements, dissolved,
-                        f"固相 {substance.name}")
-                records["solids"].append((cell, phase_name, dissolved))
+                if dissolved > 0.0:
+                    _inject(cell, elements, dissolved,
+                            f"固相 {substance.name}")
+                    records["solids"].append((cell, phase_name, dissolved))
+
+                # ── 析出/晶粒生长（SI>0）──
+                # 与溶解共用同一套速率常数，只把驱动力换成过饱和方向。
+                # 已有晶种没有成核势垒，SI 刚过 0 就会长。
+                if si is not None and si > 0.0:
+                    precip_probe = kinetics.GrainState(
+                        moles=state.moles,
+                        initial_moles=state.initial_moles,
+                        initial_area_m2=state.initial_area_m2,
+                        initial_radius_m=state.initial_radius_m)
+                    precipitated = kinetics.integrate_precipitation(
+                        precip_probe, dt_kin, params.model,
+                        si=si, ph=ph, co2_molality=co2,
+                        kd_m_s=params.kd_m_s,
+                        solubility_mol_l=params.solubility_mol_l,
+                        rate_constant_mol_m2_s=params.rate_constant_mol_m2_s,
+                        temperature_c=float(self.thermal.cell_temp[cell]),
+                        arrhenius_ea_j_mol=params.arrhenius_ea_j_mol,
+                        max_moles=_available_moles(cell, elements),
+                    )
+                    if precipitated > 1.0e-18:
+                        _inject(cell, elements, -precipitated,
+                                f"析出 {substance.name}")
+                        records["precipitates"].append(
+                            (cell, phase_name, precipitated, False))
+
+            # ── 均相成核：没有晶种但 SI 超过阈值 ──
+            # 候选相来自 SELECTED_OUTPUT 的 SI 列（已注册全部固相），
+            # 因此混合两种溶液产生过饱和时会自动出现新固相。
+            handled = set(states.keys())
+            for phase_name, si_vals in si_arrays.items():
+                if phase_name in handled:
+                    continue
+                if si_vals is None or not np.isfinite(si_vals[cell]):
+                    continue
+                if float(si_vals[cell]) <= kinetics.NUCLEATION_SI_THRESHOLD:
+                    continue
+                substance = substances.solid_substance_for_phase(phase_name)
+                if substance is None:
+                    continue
+                try:
+                    params = substances.solid_kinetics(substance.key)
+                except KeyError:
+                    continue
+                if params.model == kinetics.RATE_INERT:
+                    continue
+                area = kinetics.NUCLEATION_AREA_M2_PER_L * max(
+                    float(water_l[cell]), 1e-12)
+                # GrainState.area_m2() 在 moles=0 时返回 0；用极小种子让
+                # 首步就有成核等效面积，析出量由积分器真实累加。
+                seed = kinetics.GrainState(0.0, 0.0, area, 0.0)
+                elements = substances.aqueous_elements_for_phase(phase_name)
+                precipitated = kinetics.integrate_precipitation(
+                    seed, dt_kin, params.model,
+                    si=float(si_vals[cell]), ph=ph, co2_molality=co2,
+                    kd_m_s=params.kd_m_s,
+                    solubility_mol_l=params.solubility_mol_l,
+                    rate_constant_mol_m2_s=params.rate_constant_mol_m2_s,
+                    temperature_c=float(self.thermal.cell_temp[cell]),
+                    arrhenius_ea_j_mol=params.arrhenius_ea_j_mol,
+                    max_moles=_available_moles(cell, elements),
+                    fixed_area_m2=area,
+                )
+                if precipitated <= 1.0e-18:
+                    continue
+                _inject(cell, elements, -precipitated,
+                        f"成核 {substance.name}")
+                records["precipitates"].append(
+                    (cell, phase_name, precipitated, True))
 
         # ── 气泡 → 液相传质 ──
         for cell in gas_cells:
@@ -1856,11 +3653,12 @@ class CoupledSimulation:
                 _inject(cell, elements, transferred, f"气体 {name}")
                 records["gases"].append((cell, name, transferred))
 
-        if records["solids"] or records["gases"]:
+        if records["solids"] or records["gases"] or records["precipitates"]:
             _chem_logger.debug(
-                "Frame %d 动力学注入: 固相 %d 项 / 气相 %d 项（dt=%.3g s，"
-                "倍率 %.1f×）", self.frame_count,
+                "Frame %d 动力学注入: 溶解 %d 项 / 气相 %d 项 / 析出 %d 项"
+                "（dt=%.3g s，倍率 %.1f×）", self.frame_count,
                 len(records["solids"]), len(records["gases"]),
+                len(records["precipitates"]),
                 dt_kin, self._kinetics_time_scale)
         return result, records
 
@@ -1896,6 +3694,27 @@ class CoupledSimulation:
             if not inventory:
                 self._gas_kinetic_cells.discard(cell)
                 self._gas_phase_assignment[cell] = -1
+        # ── 析出/成核：RunCells 收敛后才把固相库存加上去 ──
+        # 与溶解同一原则：失败重试的帧里元素并没有真正离开溶液。
+        water_l = None
+        for cell, phase_name, moles, is_new in records.get("precipitates", ()):
+            cell = int(cell)
+            amount = float(moles)
+            if amount <= 0.0:
+                continue
+            state = self._solid_kinetics[cell].get(phase_name)
+            if state is None:
+                if not is_new:
+                    raise RuntimeError(
+                        f"单元 {cell} 的动力学固相 {phase_name!r} 状态丢失，"
+                        "无法提交析出量")
+                if water_l is None:
+                    water_l = self._chem_cell_water_liters()
+                state = kinetics.nucleation_state(amount, float(water_l[cell]))
+                self._solid_kinetics[cell][phase_name] = state
+            else:
+                state.moles += amount
+            self._solid_phase_moles[cell][phase_name] = state.moles
 
     # ------------------------------------------------------------------
 
@@ -1964,6 +3783,11 @@ class CoupledSimulation:
         cell_conc = self._diffuse_cell_concentrations(cell_conc, dt)
 
         base_conc = cell_conc
+        # 固相热分解产生的溶解元素（如 KOH）在上一次物理帧已记账，
+        # 这里注入本步浓度场；RunCells 失败时 base_conc 不含它们，待注入量
+        # 也不会清掉，下一次重试继续生效。
+        cell_conc, pending_applied = self._apply_pending_solution_moles(
+            cell_conc)
         cell_conc, kinetic_records = self._apply_kinetic_injections(
             cell_conc, dt, significant_cells_mask)
 
@@ -2028,8 +3852,15 @@ class CoupledSimulation:
         porosity = np.where(water_l > 0.0, np.maximum(water_l, 1e-9), 0.3)
         self.rm.SetRepresentativeVolume([1.0] * n_cells)
         self.rm.SetPorosity(porosity.astype(np.float64).tolist())
-        self.rm.SetTemperature([25.0] * n_cells)
-        self.rm.SetPressure([1.0] * n_cells)
+        # 温度/压力取自热学场与容器顶空。PHREEQC 的温度单位是 °C；
+        # -20°C 的防冻下限对液相数据库无意义，抬到 1°C 起算；
+        # 化学步单独截在 CHEM_MAX_TEMPERATURE_C（合并库实测可信上限），
+        # 物理温度场可到 2000°C，但水早已超临界、库外推不可信，
+        # 高温现象由 Python 侧的分解/燃烧层表达，不喂给 PHREEQC。
+        temps = np.clip(self.thermal.cell_temp, 1.0, CHEM_MAX_TEMPERATURE_C)
+        self.rm.SetTemperature(temps.astype(np.float64).tolist())
+        pressure = float(self.headspace_pressure_bar)
+        self.rm.SetPressure([pressure] * n_cells)
     
         # ── 重试逻辑 ──
         current_dt = dt
@@ -2098,6 +3929,14 @@ class CoupledSimulation:
         # 放在收敛且长度校验之后，保证掩码和当前 GetSelectedOutput() 同源。
         self._chem_mapped_mask = significant_cells_mask.copy()
         self._chem_mapped_frame = self.frame_count
+        # 分解产物元素已经真实进入本步溶液并在 RunCells 中平衡过，可以清除。
+        self._clear_pending_solution_moles(pending_applied)
+        # 相变（H2O2 催化分解 / CO2 析出 / 挥发）：直接改 new_conc，
+        # 气体进单元气泡库存或容器顶空。
+        self._apply_phase_transitions(
+            new_conc, dt, significant_cells_mask)
+        # 水活度：化学步刚算出的 aH2O 用于沸腾点升高（依数性）。
+        self._update_water_activity()
         # 【收尾 1】到这里才叫"化学步真的执行了"：RunCells 返回 0，
         # 且 GetConcentrations 长度校验通过。
         self._chem_step_executed = True
@@ -2374,6 +4213,20 @@ class CoupledSimulation:
                 return idx
         return -1
 
+    def get_2d_temperature(self) -> np.ndarray:
+        """温度场沿 Y 取"柱内最高温度"，返回 (iz, ix) °C。
+
+        浓度按柱积分（总量有意义）、pH 取最偏离中性的值；温度两样都不对：
+        一根水柱里 1 cm³ 的 300 °C 热点被同柱 10 cm³ 的 25 °C 水平均下来就
+        看不见火了。取柱内最大值才能把火头/加热区的位置显示出来。
+        """
+        n = int(self.chem_field.n_chem_cells_per_dim)
+        temps = np.asarray(self.thermal.cell_temp, dtype=np.float64)
+        if temps.size != n * n * n:
+            # 温度场和化学场不同网格（域刚被容器对齐过），本帧画不了
+            return np.full((n, n), np.nan, dtype=np.float64)
+        return temps.reshape((n, n, n)).max(axis=1)
+
     def get_2d_field(self, kind: str = "solute",
                      amount: bool = False) -> Optional[np.ndarray]:
         """把 3D 化学网格在 Y 方向积分（求和）成 2D 场，供分布图直接显示。
@@ -2386,6 +4239,7 @@ class CoupledSimulation:
 
         Args:
             kind: 'solute' = 溶质浓度柱积分；'ph' = 该柱子的 pH 极值；
+                  'temperature' = 该柱子的最高温度（°C，见 get_2d_temperature）；
                   也可以是组分名（'C' / 'Fe' …）或 SelectedOutput 里的物种名
                   （'Fe+2' / 'HCO3-' …），后两者都按柱积分显示。
                   pH 的极性必须按"最偏离中性"取（酸取最小、碱取最大），
@@ -2396,6 +4250,9 @@ class CoupledSimulation:
         Returns:
             field2d: (n_dim, n_dim) float64，行 = iz、列 = ix；无数据时返回 None。
         """
+        if kind == "temperature":
+            # 温度场不依赖化学（没跑化学步也有温度），必须在组分检查之前返回
+            return self.get_2d_temperature()
         if self.n_comps == 0 or not self.comp_names:
             return None
 
@@ -2513,6 +4370,33 @@ class CoupledSimulation:
                 "SelectedOutput 长度 %d != %d×%d", raw.size, n_rows, n_cols)
             return None, None
         return raw.reshape((n_cols, n_rows)).T, headings
+
+    def _update_water_activity(self) -> None:
+        """从 SelectedOutput 的 aH2O 列更新逐单元水活度。
+
+        数据来源是 phreeqc_config 里 USER_PUNCH 的 `PUNCH ACT("H2O")`。
+        未参与本步化学的单元（SelectedOutput 恒 0）保持上一次的值；
+        缺列时只警告一次并继续按纯水（a_w=1）处理，不阻断仿真。
+        """
+        matrix, headings = self._selected_output_matrix()
+        if matrix is None or not headings:
+            return
+        try:
+            col = headings.index("aH2O")
+        except ValueError:
+            if not self._warned_missing_a_h2o:
+                self._warned_missing_a_h2o = True
+                _chem_logger.warning(
+                    "SelectedOutput 缺少 aH2O 列，沸点升高暂按纯水处理")
+            return
+        vals = np.array(matrix[:, col], dtype=np.float64, copy=True)
+        good = np.isfinite(vals) & (vals > 0.0) & (vals <= 1.0001)
+        mask = self._chem_mapped_mask
+        if mask is not None and mask.shape[0] == vals.size:
+            good &= mask
+        if np.any(good):
+            self._water_activity_by_cell[good] = np.clip(
+                vals[good], 0.01, 1.0)
 
     def _cell_ph_map(self) -> Optional[np.ndarray]:
         """(n_cells,) 的单元 pH 场；未参与本步化学的单元是 NaN。
@@ -2644,9 +4528,26 @@ class CoupledSimulation:
         for inventory in self._solid_phase_moles:
             for name, moles in inventory.items():
                 solids[name] = solids.get(name, 0.0) + float(moles)
+        # 分解残渣也是固相库存的一部分（只是不参与溶解平衡）。
+        for inventory in self._residue_moles:
+            for name, moles in inventory.items():
+                solids[name] = solids.get(name, 0.0) + float(moles)
         for inventory in self._gas_comp_moles:
             for name, moles in inventory.items():
                 gases[name] = gases.get(name, 0.0) + float(moles)
+
+        # 密封容器的顶空也是整杯物质的一部分：初始空气 + 逸入的不可凝
+        # 气体 + 水蒸气。只统计单元气泡会漏掉这部分（用户看到的"总量"
+        # 就少了顶空空气和燃烧产物）。开口容器气体直接逸出，不记账。
+        headspace: Dict[str, float] = {}
+        if not self.vessel.is_open:
+            for name, moles in self.vessel.gas_composition().items():
+                value = float(moles)
+                if value > 0.0:
+                    headspace[f"{name}(g)"] = value
+            vapor = float(self.vessel.vapor_moles_total)
+            if vapor > 0.0:
+                headspace["H2O(g)"] = vapor
 
         return {
             "particle_count": int(self.chem_field.cell_counts.sum()),
@@ -2656,8 +4557,11 @@ class CoupledSimulation:
             "aqueous_species": aqueous_species,
             "solid": solids,
             "gas": gases,
+            "headspace": headspace,
             "solid_total_mol": float(sum(solids.values(), 0.0)),
-            "gas_total_mol": float(sum(gases.values(), 0.0)),
+            "headspace_total_mol": float(sum(headspace.values(), 0.0)),
+            "gas_total_mol": float(sum(gases.values(), 0.0)
+                                   + sum(headspace.values(), 0.0)),
         }
 
 
@@ -2688,25 +4592,111 @@ class CoupledSimulation:
         _chem_logger = logging.getLogger("chemical_warnings")
         global last_data
         self.frame_count += 1
+        self._frame_observations.clear()
         stats: Dict = {
             "frame": self.frame_count,
             "chemical_step": False,
             "n_particles": 0,
-            "chem_time": 0.0
+            "chem_time": 0.0,
+            "temperature_max_c": float(self.thermal.cell_temp.max()),
+            "temperature_mean_c": float(self.thermal.cell_temp.mean()),
+            "evaporated_kg": float(self.thermal.evaporated_kg.sum()),
+            "boiling_cells": 0,
+            "temperature_limited": False,
+            "vapor_moles": 0.0,
+            "vessel_pressure_bar": float(self.headspace_pressure_bar),
+            "vessel_peak_pressure_bar": float(self.vessel.peak_pressure_bar),
+            "vessel_mode": "open" if self.vessel.is_open else "closed",
+            "vessel_limit_bar": (
+                None if self.vessel.is_open
+                else float(self.vessel.pressure_limit_bar)),
+            "combustion_enabled": bool(self.combustion.enabled),
+            "combustion_burned_mol": 0.0,
+            "pyrolysis_burned_mol": 0.0,
+            "combustion_heat_w": 0.0,
+            "combustion_active_cells": 0,
+            "o2_consumed_mol": 0.0,
+            "deflagration": False,
+            "deflagration_reason": None,
+            "decomposition_mol": 0.0,
+            "decomposition_cells": 0,
+            "h2o2_decomposed_mol": 0.0,
+            "exsolved_gas_mol": 0.0,
+            "volatilized_mol": 0.0,
+            "sublimed_mol": 0.0,
+            "phase_heat_w": 0.0,
+            # 本帧现象 [(key, 文案), ...]：化学层判断，GUI 只渲染。
+            "observations": (),
+            "fire_enabled": bool(self.fire.enabled and self.combustion.enabled),
+            "burning_particles": 0,
+            "burning_cells": 0,
+            "newly_ignited_particles": 0,
+            "newly_ignited_cells": 0,
+            "extinguished_particles": 0,
+            "extinguished_cells": 0,
+            "oxygen_starved": False,
+            "experiment_failed": self.failure_reason is not None,
+            "failure_reason": self.failure_reason,
         }
+        if self.failure_reason is not None:
+            # 容器已经爆裂：不再推进物理/化学，只把失败状态持续报给 GUI。
+            return stats
         
         # ── 物理步（每帧执行）──
+        nominal_dt = float(CONFIG.DEFAULT_TIME_STEP)
+        physics_dt = nominal_dt
         if self.mesh_system is not None:
             try:
                 self.mesh_system.step_simulation()
+                # 实际步长会被 CFL 截小（见 _cfl_time_step），化学时钟必须
+                # 用真正走过的 dt，而不是名义值，否则又会出现时差。
+                # _cfl_time_step 只会取 min(名义值, CFL 上限)，因此合理范围是
+                # (0, 名义值]；越界说明读到了替身/失效字段，退回名义值。
+                raw_dt = float(self.mesh_system.solver.dt[None])
+                if np.isfinite(raw_dt) and 0.0 < raw_dt <= nominal_dt:
+                    physics_dt = raw_dt
             except Exception as e:
                 _chem_logger.error(f"物理步执行失败: {e}")
+        if self.chem_real_time:
+            self._physics_time_since_chem += max(physics_dt, 0.0)
 
         # ── 更新粒子→单元映射 ──
         # 【修复 b3/D3】不再用"粒子数量增量"识别新粒子：那假设了行号==粒子号。
         # 每帧重新取一次稳定 id，再按 _particle_solution_ready 掩码兜住漏播种的粒子。
         self._update_particle_mapping()
         self._initialize_new_particles()
+
+        # ── 温度场 / 燃烧（跟随物理时间，每帧推进）──
+        # 放在映射之后：粒子移动改变了单元水量，热容必须用新水量。
+        # 燃烧先于温度场：本帧放热作为 heat_source_w 注入，同帧生效。
+        try:
+            # 固相热分解先于燃烧：分解可能放出可燃/助燃气体，本帧就能参与。
+            stats.update(self._step_decompositions(physics_dt))
+            # 气体输运在燃烧之前：分解刚放出的氧要先摊到邻近单元，
+            # 燃烧才拿得到"本格实际能用的氧"。
+            stats.update(self._step_gas_transport(physics_dt))
+            # 气-气化合紧跟输运：扩散刚把两种气体送进同一格，这一帧就要化合
+            # （白烟、H2 在 Cl2 里燃烧都是"到了一起就反应"，没有等待期）。
+            stats.update(self._step_gas_combinations(physics_dt))
+            # 火焰层先于燃烧：它算出的 burning_keys 决定"哪些单元的燃料
+            # 已经被火头烧到、无视温度直接烧"。
+            stats.update(self._step_fire(physics_dt))
+            stats.update(self._step_combustion(physics_dt))
+            heat_source_w = (
+                np.asarray(self._combustion_heat_w, dtype=np.float64)
+                + self._oxidizer_heat_w
+                + self._decomposition_heat_w
+                + self._h2o2_heat_w
+                + self._gas_combination_heat_w
+                + self._sublimation_heat_w)
+            stats.update(self._step_thermal(
+                physics_dt, heat_source_w=heat_source_w))
+            stats["phase_heat_w"] = float(np.sum(
+                self._decomposition_heat_w + self._h2o2_heat_w
+                + self._sublimation_heat_w))
+            self._push_particle_temperatures()
+        except Exception as e:
+            _chem_logger.error(f"温度场/燃烧/分解推进失败 (Frame {self.frame_count}): {e}")
 
         # 记录活跃粒子数（口径唯一：就是本帧的稳定 id 集合）
         ids = self._row_ids if self._row_ids is not None else np.zeros(0, dtype=np.int64)
@@ -2766,7 +4756,7 @@ class CoupledSimulation:
                 # 2. 调用 PHREEQCRM.RunCells()
                 # 自动模式在这最后一刻才取时间：上面聚合浓度可能花掉上百毫秒，
                 # 那也算"距上次化学步的真实间隔"，必须计入化学时间。
-                chem_wall = self._arm_real_time_chem_step()
+                self._arm_real_time_chem_step()
                 new_conc = self._run_chemical_step(cell_conc, self.chem_dt)
                 # 【收尾 1 —— 领队 seq 26 二.1】_run_chemical_step 有多条提前
                 # return 的路径（rm=None / 本步无可算单元 / CreateMappingSWIG 失败 /
@@ -2783,12 +4773,12 @@ class CoupledSimulation:
                     # 3. 广播回单元内所有粒子
                     self._broadcast_to_particles(new_conc)
 
-                    # 4. 累计化学时间步
+                    # 4. 累计化学时间步；物理时间累加器只在化学步成功后才清零，
+                    # 失败期间走过的物理时间会并入下一次化学步。
                     self.accumulated_chem_dt += self.chem_dt
                     self.chem_field.reaction_dt += self.chem_dt
-                    if chem_wall is not None:
-                        # 这一步真跑成了，真实时间时钟才向前挪一格
-                        self._last_chem_wall = chem_wall
+                    self._physics_time_since_chem = 0.0
+                    stats["chem_dt_used"] = float(self.chem_dt)
 
                     # 【收尾 3 —— 领队 seq 26 二.3】原来这里为了一条 debug 日志
                     # 额外调用 get_particle_ph()：它要遍历全部粒子、查 SelectedOutput
@@ -2798,6 +4788,12 @@ class CoupledSimulation:
 
                     stats["chemical_step"] = True
                     stats["chem_time"] = float(self.accumulated_chem_dt)  # 转换为Python float类型
+                    # 相变统计只在真正跑过化学步的帧上报；phase_heat_w
+                    # 已经由热学段按实际放热数组给出，不重复叠加。
+                    for key in ("h2o2_decomposed_mol", "exsolved_gas_mol",
+                                "volatilized_mol", "sublimed_mol"):
+                        stats[key] = float(
+                            self._last_phase_transition_stats.get(key, 0.0))
 
                     _chem_logger.info(f"Frame {self.frame_count}: 化学步执行完成")
                 
@@ -2820,6 +4816,10 @@ class CoupledSimulation:
             # print(f"重塑后形状: {cell_conc.shape}")
             #
             # self._broadcast_to_particles(cell_conc)
+
+        # 现象文案在这一刻才发布：化学段（升华/显色/气体化合）只往
+        # _frame_observations 里写，无论走哪条分支都只发布一次。
+        stats["observations"] = tuple(self._frame_observations.items())
         return stats
 
     def run(self, n_frames: int) -> List[Dict]:

@@ -73,6 +73,7 @@ Mn(+6)      MnO4-2    0         Mn
 Mn(+7)      MnO4-     0         Mn
 Cl(5)       ClO3-     0         Cl
 Cl(-1)      Cl-       0         Cl
+Cl(0)       Cl2       0         Cl
 # —— 有机酸（Acetate 取 LLNL，其余取 minteq.v4；拟元素约定：物种名含主组分名） ——
 Acetate     HAcetate  0         Acetate   60.052
 Citrate     Citrate-3 2         Citrate   189.102
@@ -82,6 +83,10 @@ Tartarate   Tartarate-2 0       Tartarate 148.072
 Ethanol     Ethanol   0         Ethanol   46.068
 # —— 双氧水：拟元素主组分（同 Ethanol 先例），可整分子投放，氧化还原不偶联 ——
 Peroxide    Peroxide  0         Peroxide    34.015
+# —— 蔗糖 / 淀粉：拟元素主组分（同 Ethanol 先例），整分子投放，氧化还原不偶联 ——
+# 溶解度：蔗糖 25℃ 约 5.9 mol/kgw（203.9 g/100 g 水）；淀粉冷水几乎不溶。
+Sucrose     Sucrose   0         Sucrose   342.297
+Starch      Starch    0         Starch    162.141
 SOLUTION_SPECIES
 H+ = H+
 	-gamma 9 0
@@ -1036,6 +1041,10 @@ log_k 0
 Ethanol = Ethanol
 -log_k 0
 Peroxide = Peroxide
+Sucrose = Sucrose
+-log_k 0
+Starch = Starch
+-log_k 0
 -log_k 0
 # SO2 水合/电离 pKa1=1.86, pKa2=7.2；SO2 由硫酸根还原定义 E°=0.17 V
 SO4-2 + 4 H+ + 2 e- = SO2 + 2 H2O
@@ -1044,9 +1053,25 @@ SO2 + H2O = HSO3- + H+
 -log_k -1.86
 HSO3- = SO3-2 + H+
 -log_k -7.2
-# HCl 离子对（近似，浓盐酸挥发建模用）
-H+ + Cl- = HCl
--log_k -0.6
+# Cl2(aq) 由氧化还原电对定义（恒等式写法 phreeqc.exe 拒：真元素不能自指）
+# E0(Cl2/Cl-)=1.358 V -> log_k = 2*1.358/0.05916 = 45.9
+2 Cl- = Cl2 + 2 e-
+-log_k -45.9
+# 少写 -log_k 这一行 = PHREEQC 按 log_k 0 处理，等于把 Cl2/Cl- 电对的 E° 当成 0 V：
+# 实测 utils.get_solution_definition 里 pH 3 的盐酸单元（Cl 1000 mg/L as HCl charge）
+# 当场不收敛（Cl Charge balance residual -1.03e-3，RunString=-7），而 test_water_activity
+# 的端到端 setUp 用 ErrorHandlerMode(1)，整条 pytest 进程被 abort。补上 -45.9 后 RunString=0。
+# 符号口径：本行按氧化向写（电子在右，因为 PHREEQC 要求被定义的主组分 Cl2 落在产物侧，
+# 实测反写成 Cl2 + 2 e- = 2 Cl- 会报 Reaction for species has not been defined），
+# 所以取还原向 45.9 的相反数。
+# NO2(aq)：N(+4) 在本库没有主组分（只有 +5/+3/0/-3），照上面 SO2 的先例
+# 由高价主组分 NO3- 还原定义。半反应 NO3- + 2 H+ + e- = NO2 + H2O 是
+# 1 个电子（N +5 → +4），别照抄 SO2 那条的 2 电子。
+# E°=0.78 V（WiredChemist 酸介质表；同族表列 0.80 V），log_k = 1×E°/0.05916
+# = 13.19。0.02 V 的分歧折 0.34 个 log_k，只挪 NO2 在还原态/氧化态之间的
+# 分配比例，不影响 NO2 能不能存在，所以取 0.78 那档并把两说写在这。
+NO3- + 2 H+ + e- = NO2 + H2O
+-log_k 13.19
 PHASES
 Calcite
 	CaCO3 = CO3-2 + Ca+2
@@ -1446,10 +1471,50 @@ AgCl
 # —— 气相组分（Henry 常数 KH 取常见值，log_k=log10(1/KH) 符号仿 CO2(g) 行） ——
 SO2(g)
 	SO2 = SO2
-	-log_k -0.09    # KH≈1.23 mol/(L·atm)
+	-log_k 0.09    # KH=1.23 mol/(L·atm)，本轮实测约定：数值=log10(KH)
+	# 临界参数：Tc 157.8 ℃ = 430.9 K，Pc 7.87 MPa = 77.7 atm，ω 0.245
+	   # PHREEQC 3.8.9 实测：PHASES 里写了 -T_c 的气走 Peng-Robinson，
+	   # 和没写的气同在一个 GAS_PHASE 里会硬错 “Cannot calculate a mixture
+	   # of ideal and Peng_Robinson gases”，十个气组分必须件件带三件套
+	-T_c 430.9; -P_c 77.7; -Omega 0.245
 HCl(g)
-	HCl = HCl
-	-log_k -1.28    # KH≈19 mol/(L·atm)
+	HCl = H+ + Cl-
+	-log_k 6.29    # sit.dat 与 Thermoddem 两库同值；ΔfG(HCl,g)=-95.30, ΔfG(HCl,aq)=-131.23
+	               # kJ/mol -> (131.23-95.30)/5.708 = 6.294（NIST Cox&Wagman 1989）
+	-delta_h -74.77    # kJ/mol，同上（89COX/WAG）。原先写 `HCl = HCl` -1.28 是错的：
+	               # 恒等式那版指未解离分子 HCl，等于把极易溶的盐酸当成 0.052 M/atm 的弱溶气
+	# 临界参数：Tc 51.5 ℃ = 324.7 K，Pc 8.201 MPa = 81.0 atm，ω 0.132
+	   # PHREEQC 3.8.9 实测：PHASES 里写了 -T_c 的气走 Peng-Robinson，
+	   # 和没写的气同在一个 GAS_PHASE 里会硬错 “Cannot calculate a mixture
+	   # of ideal and Peng_Robinson gases”，十个气组分必须件件带三件套
+	-T_c 324.7; -P_c 81.0; -Omega 0.132
+# —— 氯气（合并库原先没有）：写法照 CO2(g)/O2(g)，数值=log10(KH) ——
+Cl2(g)
+	Cl2 = Cl2
+	-log_k -1.02    # KH=0.096 mol/(L·atm)，Sander 汇编 Hcp=9.5e-4 mol/(m3·Pa)
+	-delta_h -20.3    # Cl2(aq) 生成焓近似（NIST/CRC -20.3 ~ -22.7 kJ/mol）
+	-T_c 417.2; -P_c 77.1; -Omega 0.069
+# —— 二氧化氮：硝酸盐热分解的招牌棕色气（AgNO3/Pb(NO3)2/Cu(NO3)2 都出它）——
+NO2(g)
+	NO2 = NO2
+	-log_k -1.92    # KH=0.012 mol/(L·atm)，NIST WebBook 对 NO2 的亨利常数评述值；
+	                # 同页散布 0.0070~0.041，高端那几个含水解/二聚的表观贡献，
+	                # 这里要的是纯物理溶解那档，取文献综述值 0.012
+	-T_c 431.2; -P_c 98.7; -Omega 0.851
+	   # Tc 158 ℃ / Pc 10 MPa / ω 0.851（AP1700 物性表，同页 Zc 0.233、
+	   # ΔHf 33.2 kJ/mol 与 NIST 一致，所以这张表的临界列可信）。
+	   # NO2/N2O4 是缔合体系，这三个临界值实测不到，文献（Int J Thermophys 2025）
+	   # 明说是由 Monte-Carlo/状态方程拟合出来的——所以 ω 0.851 大得反常但不奇怪。
+# —— 蔗糖（拟元素整分子相）：log_k = log10(25℃ 溶解度 5.9 mol/kgw)，γ=1 近似 ——
+# 饱和糖水 a_w≈0.73，活度明显偏离 1；这个 log_k 只用于演示"能不能溶完"。
+Sucrose
+	Sucrose = Sucrose
+	-log_k 0.77
+# —— 淀粉：冷水几乎不溶（单体 <1e-3 mol/kgw）；60~80 ℃ 糊化只是吸水膨胀，
+#    本模型不建糊化的温度依赖，按恒定"溶解度"给近似值 ——
+Starch
+	Starch = Starch
+	-log_k -3.0
 GAS_BINARY_PARAMETERS
 H2O(g)  CO2(g)           0.19
 H2O(g)  H2(g)           -0.5

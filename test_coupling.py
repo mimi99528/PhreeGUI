@@ -32,6 +32,7 @@ from coupled_simulation import (
     CHEM_MAX_RETRIES,
     DEFAULT_PARTICLE_VOLUME,
 )
+from modular_mesh_system.utils.config import CONFIG
 from utils import build_consecutive_mapping
 
 
@@ -554,6 +555,50 @@ class TestChemicalStepControl(unittest.TestCase):
             sim.step()
         expected_time = n_steps * sim.chem_dt
         self.assertAlmostEqual(sim.accumulated_chem_dt, expected_time)
+
+    def test_auto_chem_dt_uses_accumulated_physics_time(self):
+        """自动模式：chem_dt = 距上次化学步累计的物理步长，与墙钟无关。"""
+        sim, _ = self._build_sim(chem_step_ratio=3)
+        sim.chem_real_time = True
+        sim.reset_chem_clock()
+
+        # 前两帧不触发化学步，但物理时间照常累计
+        sim.step()
+        sim.step()
+        self.assertEqual(sim.accumulated_chem_dt, 0.0)
+        expected = 3.0 * float(CONFIG.DEFAULT_TIME_STEP)
+
+        stats = sim.step()
+        self.assertTrue(stats["chemical_step"])
+        self.assertAlmostEqual(sim.chem_dt, expected, places=9)
+        self.assertAlmostEqual(sim.accumulated_chem_dt, expected, places=9)
+        self.assertAlmostEqual(stats["chem_dt_used"], expected, places=9)
+
+        # 成功后累加器清零；下一个化学步只拿新累计的 3 个物理步
+        for _ in range(3):
+            stats = sim.step()
+        self.assertAlmostEqual(sim.accumulated_chem_dt, 2.0 * expected, places=9)
+
+    def test_auto_chem_dt_keeps_time_across_failed_step(self):
+        """化学步失败时不能丢掉这段时间，下一次成功步要把它们补上。"""
+        sim, rm = self._build_sim(chem_step_ratio=1)
+        sim.chem_real_time = True
+        sim.reset_chem_clock()
+
+        rm.RunCells.side_effect = lambda: 1  # 全部失败
+        for _ in range(4):
+            stats = sim.step()
+            self.assertFalse(stats["chemical_step"])
+        self.assertEqual(sim.accumulated_chem_dt, 0.0)
+        self.assertGreater(sim._physics_time_since_chem, 0.0)
+
+        rm.RunCells.side_effect = lambda: 0  # 恢复成功
+        stats = sim.step()
+        self.assertTrue(stats["chemical_step"])
+        self.assertAlmostEqual(
+            sim.chem_dt, 5.0 * float(CONFIG.DEFAULT_TIME_STEP), places=9)
+        self.assertAlmostEqual(sim.accumulated_chem_dt, sim.chem_dt, places=9)
+        self.assertEqual(sim._physics_time_since_chem, 0.0)
 
     def test_retry_on_failed_run_cells(self):
         """RunCells 返回非零状态时应重试，并减小 dt"""

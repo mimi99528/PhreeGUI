@@ -24,7 +24,26 @@ import traceback
 from typing import Dict, List, Optional, Tuple
 from dataclasses import dataclass, field
 import numpy as np
+import combustion
+import fire
 import substances
+from thermal_model import CHEM_MAX_TEMPERATURE_C, MAX_TEMPERATURE_C
+
+# 物质库回填器：docs/substance_library.yaml 是物质库的真相源，启动时覆盖进
+# substances / phase_transitions / combustion 三个模块的字典（见 main()）。
+# docs/ 不是包，按路径导入；缺 PyYAML 时应用照跑，沿用代码里的内置数值。
+_DOCS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "docs")
+if _DOCS_DIR not in sys.path:
+    sys.path.insert(0, _DOCS_DIR)
+try:
+    import load_substance_library as substance_library
+except Exception:
+    substance_library = None
+
+# 温度场色条用固定量程（环境温 25 °C → 温度场硬钳上限），不用自动量程：
+# 整杯 25 °C 时自动量程会把零点几度的散热噪声拉成整幅蓝→红，
+# 看上去像"已经烧起来了"，真烧起来反而看不出量级差。
+TEMPERATURE_FIELD_RANGE_C = (25.0, MAX_TEMPERATURE_C)
 
 
 def _force_utf8_streams():
@@ -79,6 +98,12 @@ except ImportError as e:
     COUPLED_SIM_AVAILABLE = False
 
 try:
+    from vessel_model import VESSEL_PRESETS
+except ImportError as e:
+    print(f"警告: 无法导入容器预设: {e}")
+    VESSEL_PRESETS = {}
+
+try:
     from phreeqc_config import (
         FLUID_TYPE_NAMES, WATER_COMPOSITIONS, liquid_molarity_bounds,
         selected_output_species)
@@ -98,6 +123,13 @@ logging.basicConfig(
                   logging.INFO),
     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger(__name__)
+
+# 物质库的标签页顺序（固体/液体/气体 + 工具）。索引即 QTabWidget 的页号，
+# 三处用到（建页、切页、按 key 反查页），必须共用同一个元组，否则加了
+# "工具"页之后切页会选错列表。
+SUBSTANCE_PHASE_TABS = (
+    substances.PHASE_SOLID, substances.PHASE_LIQUID,
+    substances.PHASE_GAS, substances.PHASE_TOOL)
 
 @dataclass
 class ChemicalScenario:
@@ -132,6 +164,8 @@ class ChemistryVisualizationWidget(QWidget):
         # 标题里的指标名：场景决定看「溶质浓度 / pH / 溶解态铁 …」，
         # 不能让三个场景都用同一句「化学场分布」，否则看不出区别。
         self._field_label = "化学场"
+        # (下限, 上限)：两者都为 None 时按数据自动量程；温度场用固定量程。
+        self._value_range = (None, None)
 
     _LUT = None  # 256 级颜色查找表（首次使用时构建）
 
@@ -164,9 +198,12 @@ class ChemistryVisualizationWidget(QWidget):
             painter.drawText(self.rect(), Qt.AlignCenter, "等待仿真数据...")
             return
 
-        width = self.width() - self.colorbar_width - 20
-        height = self.height() - 40
         margin = 20
+        # 右边要留出"色条本体 + 读数文字"的位置，否则色条被切掉一条、
+        # 读数（温度场尤其要看数）整段画到控件外面看不见。
+        right_room = self.colorbar_width + 46
+        width = self.width() - right_room - 2 * margin
+        height = self.height() - 40
 
         painter.drawImage(QRect(margin, margin, max(1, width), max(1, height)),
                           self._image)
@@ -174,7 +211,10 @@ class ChemistryVisualizationWidget(QWidget):
                            self._min_val, self._max_val)
 
         painter.setPen(QPen(QColor(255, 255, 255)))
-        painter.setFont(QFont("Arial", 10, QFont.Bold))
+        title_font = QFont(self.font())
+        title_font.setPointSize(10)
+        title_font.setBold(True)
+        painter.setFont(title_font)
         painter.drawText(margin, 15, f"{self._field_label}（X–Z 平面）")
         painter.setFont(QFont("Arial", 8))
         painter.setPen(QPen(QColor(180, 180, 180)))
@@ -208,12 +248,23 @@ class ChemistryVisualizationWidget(QWidget):
         self._image_rgb = None
         self.update()
 
-    def set_field_label(self, name: str):
-        """设置分布图标题里的指标名（场景切换时由主窗口调用）。"""
+    def set_field_label(self, name: str, value_range=None):
+        """设置分布图标题里的指标名与色条量程（场景/指标切换时由主窗口调用）。
+
+        value_range=(下限, 上限) 表示按固定量程上色（温度场要用环境温度→
+        硬钳上限，不能让自动量程把 25 °C 附近的噪声显示成整幅蓝→红）；
+        传 None 表示回到按数据自动量程。
+        """
         name = (name or "").strip()
-        if not name or name == self._field_label:
+        if value_range is None:
+            range_key = (None, None)
+        else:
+            range_key = (float(value_range[0]), float(value_range[1]))
+        if range_key == self._value_range and (not name or name == self._field_label):
             return
-        self._field_label = name
+        if name:
+            self._field_label = name
+        self._value_range = range_key
         self.update()
 
     # 无数据单元（NaN）用中性灰，和「蓝→绿→红」色带明显区分
@@ -246,7 +297,11 @@ class ChemistryVisualizationWidget(QWidget):
 
         self.concentration_data = sampled
         finite = np.isfinite(sampled)
-        if np.any(finite):
+        fixed_lo, fixed_hi = self._value_range
+        if fixed_lo is not None and fixed_hi > fixed_lo:
+            # 固定量程：色条读数与颜色都按它来，超出上限照样画最深色
+            vmin, vmax = fixed_lo, fixed_hi
+        elif np.any(finite):
             vmin = float(np.min(sampled[finite]))
             vmax = float(np.max(sampled[finite]))
         else:
@@ -282,11 +337,14 @@ class SimulationWorker(QObject):
     field_metadata_updated = Signal(str, bool)  # 实际指标、是否物质量
     ph_data_updated = Signal(np.ndarray)  # 保留 pH 信号契约
     particle_field_updated = Signal(str, np.ndarray)  # 指标名与粒子着色标量场
+    particle_flame_updated = Signal(np.ndarray, np.ndarray)  # 火焰颜色与在烧掩码
     inventory_updated = Signal(dict)  # 整杯物料库存
     error_occurred = Signal(str)  # 发送错误信息
+    experiment_failed = Signal(str)  # 实验失败原因（容器碎裂/爆燃）
     simulation_initialized = Signal(bool)  # 仿真初始化完成信号
     particles_updated = Signal(np.ndarray)  # 粒子数据更新信号
-    static_solids_updated = Signal(np.ndarray, np.ndarray)  # 可见固体位置与半径
+    static_solids_updated = Signal(np.ndarray, np.ndarray, np.ndarray,
+                                   np.ndarray)  # 固体位置/半径/火焰色/在烧掩码
     gas_bubbles_updated = Signal(np.ndarray, np.ndarray)  # 气泡位置与半径
     status_message = Signal(str)  # worker 线程 -> 主线程状态栏（跨线程只能走信号）
     
@@ -297,8 +355,9 @@ class SimulationWorker(QObject):
         self.coupled_sim = None
         self.speed_factor = 1.0
         self.frame_delay = 0.016  # 基础帧延迟(16ms ≈ 60FPS)
-        # 每个 UI 帧跑几次物理步。dt≈0.003s、60FPS 时 1 子步 ≈ 0.18× 实时，
-        # 水面看起来像慢动作糖浆；默认 3 子步 ≈ 0.54× 实时，可在调试面板实时调。
+        # 每个 UI 帧跑几次物理步。名义 dt=1.581 ms（还要被 CFL 截小），
+        # 60FPS 时 1 子步 ≈ 0.095× 实时、3 子步 ≈ 0.285× 实时；
+        # 物理无法在现有分辨率追上墙钟，化学/热学只能跟随物理累计时间。
         self.physics_substeps = 3
         # 溶解 / 气液传质的时间倍率（1.0 = 按真实化学时间积分）。
         # 它只乘在动力学速率上，不改 PHREEQC 的平衡计算和物理 dt。
@@ -307,16 +366,33 @@ class SimulationWorker(QObject):
         # 默认值一致（以前界面写死 2 帧 / 3600 s，却从未下发，纯装饰）。
         self.chem_step_ratio = CHEM_STEP_RATIO
         self.chem_dt = DEFAULT_CHEM_DT
-        # 化学时间默认按真实墙钟推进：每次化学步推进"距上次化学步真实过了多久"，
-        # 所以化学时间/墙钟 ≡ 1.00，与机器快慢、粒子多少、化学步频率都无关。
-        # 实测（27 个盐酸粒子、1× 速度）定长 0.067 s 会跑到 19.4 步/s，
-        # 化学时间是墙钟的 1.30 倍；固定步长做不到跟住真实时间，故默认走自动。
+        # 化学时间默认跟随物理累计时间：每个物理步把 CFL 后的实际 dt 累加，
+        # 化学步用它作 chem_dt。物理/化学永远是同一个时钟，卡顿、粒子数、
+        # 机器快慢都不会改变比值（旧墙钟实现实测有 3.5–11 倍时差）。
         self.chem_real_time = True
         # 每种液体的溶质摩尔浓度 mol/L（界面浓度滑块写入）。
         # 缺席 = 用 phreeqc_config 里该液体的默认浓度，绝不自己猜一个。
         self.liquid_molarity: Dict[int, float] = {}
         # 投放固体时的等效反应颗粒半径（米）；0 = 按静止颗粒数自动算。
         self.solid_grain_radius_m: float = 0.0
+        # 底部加热器（界面镜像；0 W 或未启用 = 关闭）
+        self.heater_power_w: float = 0.0
+        self.heater_region_fraction: float = 1.0
+        self.heater_enabled: bool = False
+        # 容器开口/密封与耐压预设（密封时按预设极限判定碎裂）
+        self.vessel_mode: str = "open"
+        self.vessel_preset: str = "glass_jar"
+        # 燃烧：默认按每种燃料自己的自燃点点火（inf = 不启用外部点火线）。
+        self.combustion_enabled: bool = True
+        self.ignition_threshold_c: float = math.inf
+        # 火焰蔓延（火头层）：延烧速度/火焰半径/火花半径都用 mm 口径，
+        # 与界面一致；coupled_sim.set_fire 内部换算成米。
+        self.fire_enabled: bool = True
+        self.fire_spread_mm_s: float = fire.DEFAULT_SPREAD_SPEED_M_S * 1000.0
+        self.fire_reach_mm: float = fire.DEFAULT_REACH_M * 1000.0
+        self.fire_spark_mm: float = fire.DEFAULT_SPARK_RADIUS_M * 1000.0
+        # 实验失败只提示一次；重新开始才允许再次提示。
+        self._failure_reported: bool = False
         self.simulation_timer = None  # 在 worker 线程的 start_simulation 里创建
 
         # 分布图指标：由场景决定（'solute' / 'ph' / 'Fe' / 'C' 或组分名）。
@@ -465,9 +541,9 @@ class SimulationWorker(QObject):
 
         self.is_running = True
         self.is_paused = False
-        # 重新开始：真实时间化学时钟重置，否则第一次化学步会把"启动前那段时间"
-        # 当成化学时长一次性推进去。
+        # 重新开始：物理时间累加器清零，第一次化学步只拿启动之后走过的物理时间。
         self._reset_chem_clock()
+        self._failure_reported = False
         if not self.simulation_timer.isActive():
             self.simulation_timer.start(int(self.frame_delay * 1000 / self.speed_factor))
 
@@ -546,6 +622,10 @@ class SimulationWorker(QObject):
                     # 如果数据不同步，以物理层为准
                     if mesh_particles != stats['n_particles']:
                         stats['n_particles'] = mesh_particles
+
+                # 容器碎裂/爆燃：先让本帧状态照常发出去，再停表并提示一次。
+                # coupled_sim 之后每一步都只返回失败状态，重新开始会再次提示。
+                self._report_failure_if_needed(stats)
                 
                 # 每帧一条：端到端验收驱动按此行统计"仿真状态帧"，用于
                 # 校验 D9 的 pH 账目闭合。每帧仅 1 行（约 25 行/秒），
@@ -591,7 +671,7 @@ class SimulationWorker(QObject):
             return
         try:
             kind = self.field_kind or "solute"
-            amount = bool(self.field_amount) and kind != "ph"
+            amount = bool(self.field_amount) and kind not in ("ph", "temperature")
             field = self.coupled_sim.get_2d_field(kind, amount=amount)
             has_finite = (field is not None and field.size > 0
                           and np.any(np.isfinite(field)))
@@ -616,6 +696,7 @@ class SimulationWorker(QObject):
         if self.coupled_sim is None or not hasattr(self.coupled_sim, "get_particle_field"):
             return
         kind = self.particle_field or "ph"
+        self._emit_particle_flame()
         try:
             raw = self.coupled_sim.get_particle_field(kind)
             if raw is None or raw.size == 0:
@@ -642,6 +723,28 @@ class SimulationWorker(QObject):
             logger.error("获取粒子着色标量场失败: %s", e)
             logger.error(traceback.format_exc())
 
+    def _emit_particle_flame(self) -> None:
+        """在烧粒子的火焰颜色（引擎行序），盖在化学着色之上画。
+
+        没在烧的粒子传回空掩码，主窗口就完全沿用 pH/浓度着色。
+        """
+        getter = getattr(self.coupled_sim, "get_particle_flame_rgb", None)
+        if getter is None:
+            return
+        try:
+            pair = getter()
+        except Exception as e:
+            logger.error("获取火焰颜色失败: %s", e)
+            return
+        if pair is None:
+            self.particle_flame_updated.emit(
+                np.zeros((0, 3), dtype=np.float64), np.zeros(0, dtype=bool))
+            return
+        rgb, mask = pair
+        self.particle_flame_updated.emit(
+            np.asarray(rgb, dtype=np.float64),
+            np.asarray(mask, dtype=bool))
+
     def _emit_inventory(self) -> None:
         if self.coupled_sim is None or not hasattr(self.coupled_sim, "get_beaker_inventory"):
             return
@@ -655,8 +758,8 @@ class SimulationWorker(QObject):
     def pause_simulation(self):
         """暂停/继续仿真（在 worker 线程执行，定时器也归本线程）"""
         self.is_paused = not self.is_paused
-        # 暂停期间墙钟照走但不跑化学，恢复时必须重新起算，
-        # 否则"暂停 5 分钟"会被当成 5 分钟化学时间一次性算进去。
+        # 暂停期间物理步不跑、累加器本来就不会增长；这里清零只是让恢复后
+        # 第一次化学步从恢复时刻重新算起。
         self._reset_chem_clock()
         if self.simulation_timer is not None:
             if self.is_paused:
@@ -674,6 +777,16 @@ class SimulationWorker(QObject):
         # 直接调用，删掉属性后 start_simulation 还得重建；保留对象更简单。
         if self.simulation_timer is not None:
             self.simulation_timer.stop()
+
+    def _report_failure_if_needed(self, stats: dict) -> bool:
+        """实验失败只提示一次；返回本次是否新触发（会顺手停表）。"""
+        if not stats.get("experiment_failed") or self._failure_reported:
+            return False
+        self._failure_reported = True
+        reason = str(stats.get("failure_reason") or "容器已失效")
+        self.experiment_failed.emit(reason)
+        self.stop_simulation()
+        return True
 
     @Slot(float)
     def set_speed(self, speed: float):
@@ -727,7 +840,7 @@ class SimulationWorker(QObject):
 
     @Slot(bool)
     def set_chem_real_time(self, enabled: bool):
-        """化学时间是否跟随真实墙钟（True=自动，False=用界面设定的固定 chem_dt）。"""
+        """化学时间是否跟随物理累计时间（True=自动，False=用界面设定的固定 chem_dt）。"""
         self.chem_real_time = bool(enabled)
         if self.coupled_sim is not None:
             self.coupled_sim.chem_real_time = self.chem_real_time
@@ -768,8 +881,8 @@ class SimulationWorker(QObject):
         """设置投放固体时的等效反应晶粒半径（毫米）。
 
         0 或非正数 = 恢复默认：每颗投放的静止颗粒算一颗晶粒。
-        同时改反应表面积和固体颗粒的渲染大小（物理边界尺寸仍由
-        SPH 间距决定，不能跟着变，否则边界密度会失真）。
+        同时改反应表面积、渲染半径与物理边界体积（新投放的批次按该半径
+        缩放 m_V；已投放批次的边界体积不会追溯修改，但会按新半径重画）。
         """
         try:
             value = float(radius_mm)
@@ -784,20 +897,152 @@ class SimulationWorker(QObject):
         if self._solid_batches:
             self._emit_static_solids()
 
+    @Slot(float, float, bool)
+    def set_heater(self, power_w: float, region_fraction: float,
+                   enabled: bool):
+        """底部加热器：功率（W）、区域（底面积占比）与开关。
+
+        设置保存在 worker 侧，耦合系统就绪后由 _apply_chem_settings 补发；
+        运行中修改立即生效（热学场每帧读 heater 状态）。
+        """
+        try:
+            power = float(power_w)
+            fraction = float(region_fraction)
+        except (TypeError, ValueError):
+            return
+        if not np.isfinite(power) or power < 0.0:
+            return
+        if not np.isfinite(fraction) or fraction <= 0.0:
+            return
+        self.heater_power_w = power
+        self.heater_region_fraction = min(max(fraction, 0.0), 1.0)
+        self.heater_enabled = bool(enabled)
+        if self.coupled_sim is None:
+            return
+        try:
+            cells = self.coupled_sim.set_heater(
+                self.heater_power_w, self.heater_region_fraction,
+                self.heater_enabled)
+        except Exception as e:
+            logger.error(f"设置加热器失败: {e}")
+            self.error_occurred.emit(f"设置加热器失败: {e}")
+            return
+        if self.heater_enabled and self.heater_power_w > 0.0:
+            self.status_message.emit(
+                f"底部加热：{self.heater_power_w:g} W，"
+                f"区域 {self.heater_region_fraction * 100:g}%（{cells} 个化学单元）")
+        else:
+            self.status_message.emit("底部加热已关闭")
+
+    @Slot(str, str)
+    def set_vessel(self, mode: str, preset: str):
+        """切换开口/密封容器与耐压预设；会重置顶空库存与压力。"""
+        mode = str(mode).strip().lower()
+        if mode not in ("open", "closed"):
+            return
+        preset = str(preset).strip().lower()
+        if preset not in VESSEL_PRESETS:
+            return
+        self.vessel_mode = mode
+        self.vessel_preset = preset
+        if self.coupled_sim is None:
+            return
+        try:
+            vessel = self.coupled_sim.set_vessel(mode, preset)
+        except Exception as e:
+            logger.error(f"设置容器失败: {e}")
+            self.error_occurred.emit(f"设置容器失败: {e}")
+            return
+        if vessel.is_open:
+            self.status_message.emit("容器：开口（气体直接逸出）")
+        else:
+            self.status_message.emit(
+                f"容器：{VESSEL_PRESETS[preset].label}，"
+                f"耐压 {vessel.pressure_limit_bar:g} bar")
+
+    @Slot(bool, float)
+    def set_combustion(self, enabled: bool, ignition_threshold_c: float):
+        """燃烧开关与外部点火线（°C）；inf = 按燃料自燃点。
+
+        运行中修改下一帧生效。外部点火线只负责"提前点燃"自燃点以下的
+        燃料，不能阻止燃料在自燃点自己烧起来。
+        """
+        try:
+            threshold = float(ignition_threshold_c)
+        except (TypeError, ValueError):
+            return
+        if math.isnan(threshold) or threshold <= 0.0:
+            return
+        self.combustion_enabled = bool(enabled)
+        self.ignition_threshold_c = threshold
+        if self.coupled_sim is None:
+            return
+        try:
+            self.coupled_sim.set_combustion(
+                self.combustion_enabled, self.ignition_threshold_c)
+        except Exception as e:
+            logger.error(f"设置燃烧参数失败: {e}")
+            self.error_occurred.emit(f"设置燃烧参数失败: {e}")
+
+    @Slot(bool, float, float, float)
+    def set_fire(self, enabled: bool, spread_mm_s: float,
+                 reach_mm: float, spark_mm: float):
+        """火焰蔓延开关与参数（mm/s、mm、mm），运行中下一帧生效。"""
+        try:
+            spread = float(spread_mm_s)
+            reach = float(reach_mm)
+            spark = float(spark_mm)
+        except (TypeError, ValueError):
+            return
+        if math.isnan(spread) or spread < 0.0 or reach <= 0.0 or spark <= 0.0:
+            return
+        self.fire_enabled = bool(enabled)
+        self.fire_spread_mm_s = spread
+        self.fire_reach_mm = reach
+        self.fire_spark_mm = spark
+        if self.coupled_sim is None:
+            return
+        try:
+            self.coupled_sim.set_fire(
+                self.fire_enabled, spread, reach, spark)
+        except Exception as e:
+            logger.error(f"设置火焰蔓延参数失败: {e}")
+            self.error_occurred.emit(f"设置火焰蔓延参数失败: {e}")
+            return
+        if self.combustion_enabled:
+            if math.isinf(self.ignition_threshold_c):
+                self.status_message.emit("燃烧/热解：开启，按燃料自燃点")
+            else:
+                self.status_message.emit(
+                    f"燃烧/热解：开启，外部点火线 "
+                    f"{self.ignition_threshold_c:g} °C")
+        else:
+            self.status_message.emit("燃烧/热解已关闭")
+
     def _apply_chem_settings(self) -> None:
         """把 worker 侧保存的化学设置写进新建的耦合仿真实例。"""
         if self.coupled_sim is None:
             return
         self.coupled_sim.chem_step_ratio = int(self.chem_step_ratio)
         self.coupled_sim.chem_dt = float(self.chem_dt)
-        # 真实时间口径由 coupled_sim 在化学步执行处自己算，这里只下发开关。
+        # 物理时间口径由 coupled_sim 在化学步执行处自己算，这里只下发开关。
         self.coupled_sim.chem_real_time = bool(self.chem_real_time)
         setter = getattr(self.coupled_sim, "set_kinetics_time_scale", None)
         if setter is not None:
             setter(self.kinetics_time_scale)
+        # 热学/容器/燃烧：界面可能在 worker 就绪前就改过，统一补发。
+        self.coupled_sim.set_heater(
+            self.heater_power_w, self.heater_region_fraction,
+            self.heater_enabled)
+        self.coupled_sim.set_vessel(self.vessel_mode, self.vessel_preset)
+        self.coupled_sim.set_combustion(
+            self.combustion_enabled, self.ignition_threshold_c)
+        self.coupled_sim.set_fire(
+            self.fire_enabled, self.fire_spread_mm_s,
+            self.fire_reach_mm, self.fire_spark_mm)
 
     def _reset_chem_clock(self) -> None:
-        """真实时间化学时钟重新起算：启动、恢复、切手动时都要调。"""
+        """物理时间累加器重新起算：启动、恢复、切手动时都要调。"""
         reset = getattr(self.coupled_sim, "reset_chem_clock", None)
         if reset is not None:
             reset()
@@ -986,9 +1231,9 @@ class SimulationWorker(QObject):
 
         place_solid 用 (摩尔数, 摩尔质量, 密度, 颗粒数) 反推初始比表面，所以
         "更小的颗粒 = 更大的表面积 = 溶得更快"只需要改这里的颗粒数。
-        只改反应表面积，不改 3D 里静止颗粒的个数；物理静止边界尺寸仍由
-        SPH 间距决定——但渲染半径会随晶粒半径缩放（见 _solid_visual_radius），
-        用户能看到"研细/换大块"的差别。
+        3D 里静止颗粒仍是点阵投放（相距 SPH 间距），但每颗的 Akinci 边界
+        体积与渲染半径都按这个化学半径缩放（见 place_substance_request /
+        _solid_visual_radius），做到画面上看到的大小就是化学里用的大小。
         """
         density_kg_m3 = float(
             substances.solid_kinetics(substance.key).density_kg_m3)
@@ -1031,6 +1276,25 @@ class SimulationWorker(QObject):
             cell = int(self.coupled_sim._position_to_cell_id(
                 anchor.reshape(1, 3))[0])
             grams = substance.molar_mass * moles
+
+            if substance.phase == substances.PHASE_TOOL:
+                # 点火：不往烧杯里加任何东西，只在点击处打一个明火火花。
+                # 半径内的燃料（液相粒子 + 固/气库存单元）当场着火，之后
+                # 由火焰层按"延烧速度"往外蔓延。
+                report = self.coupled_sim.spark_at(anchor)
+                names = [combustion.FUELS[key].name
+                         for key in report["fuel_keys"]]
+                if report["particles_ignited"] or report["cells_ignited"]:
+                    self.status_message.emit(
+                        f"火花点燃 {report['particles_ignited']} 颗燃料粒子、"
+                        f"{report['cells_ignited']} 个燃料单元"
+                        f"（{'、'.join(names) if names else '无'}），"
+                        f"半径 {report['spark_radius_mm']:.0f} mm")
+                else:
+                    self.status_message.emit(
+                        f"火花落空：半径 {report['spark_radius_mm']:.0f} mm 内"
+                        "没有可燃物（可燃液体/木炭/硫/可燃气体）")
+                return
 
             if substance.phase == substances.PHASE_LIQUID:
                 count = self._particle_count_for_mass(grams, 1000.0)
@@ -1088,8 +1352,19 @@ class SimulationWorker(QObject):
                 self.coupled_sim.place_solid(
                     substance.phase_name, cell_moles,
                     cell_grains=cell_grains, substance_key=substance.key)
+                # 物理边界体积跟着化学晶粒半径走：0.05 mm 晶粒的 Akinci
+                # 边界体积只有 1 mm 颗粒的 1.25e-4，不会让一小撮粉末像
+                # 一堆 1 mm 石头那样把水排开。自动模式仍用默认 m_V0。
+                boundary_radius = None
+                if grain_radius > 0.0:
+                    boundary_radius = grain_radius / float(
+                        CONFIG.METERS_PER_UNIT)
                 try:
-                    ids = mesh_system.add_static_particles(positions)
+                    if boundary_radius is None:
+                        ids = mesh_system.add_static_particles(positions)
+                    else:
+                        ids = mesh_system.add_static_particles(
+                            positions, boundary_radius=boundary_radius)
                 except Exception:
                     for c in cell_moles:
                         inventory = self.coupled_sim._solid_phase_moles[int(c)]
@@ -1138,7 +1413,8 @@ class SimulationWorker(QObject):
                 })
                 self._emit_static_solids()
                 grains_note = (
-                    f"等效晶粒半径 {grain_radius * 1000.0:.3g} mm"
+                    f"晶粒半径 {grain_radius * 1000.0:.3g} mm"
+                    "（物理边界与渲染同尺寸）"
                     if grain_radius > 0.0 else f"静止固体 {count} 粒")
                 self.status_message.emit(
                     f"已放置 {substance.name} {grams:.3g} g（{moles:.3g} mol），"
@@ -1216,18 +1492,19 @@ class SimulationWorker(QObject):
                     batch["remaining"][cell] = 0.0
 
     def _solid_visual_radius(self) -> float:
-        """固体颗粒的渲染半径（模拟单位）。
+        """固体颗粒的渲染半径（模拟单位）= 用户设置的化学晶粒半径。
 
-        自动模式沿用物理粒子半径的 1.35 倍；用户设了等效晶粒半径时，
-        渲染半径跟晶粒半径换算（夹在物理半径的 1/3 ~ 6 倍之间），让
-        "研得细/换大块"在画面上立刻可见，又不至于小到看不见或撑爆视口。
+        用户设了等效晶粒半径时，渲染半径不做任何缩放/夹取：画面上看到
+        多大，化学里就是多大（物理边界体积也在 add_static_particles 里
+        按同一半径缩放）。自动模式没有化学半径可言，沿用物理粒子半径的
+        1.35 倍，保证可见。0.05 mm 晶粒在这里约 0.0005 unit，投影后可能
+        不足 1 像素，渲染器有 2 px 下限，仍能看到一个小点。
         """
         phys = float(CONFIG.PARTICLE_RADIUS)
         grain_radius_m = float(self.solid_grain_radius_m)
         if grain_radius_m <= 0.0:
             return max(phys * 1.35, 0.008)
-        units = grain_radius_m / float(CONFIG.METERS_PER_UNIT)
-        return min(max(units, phys / 3.0), phys * 6.0)
+        return grain_radius_m / float(CONFIG.METERS_PER_UNIT)
 
     def _emit_static_solids(self) -> None:
         """把当前仍然可见的固体位置/半径发给渲染器。
@@ -1240,13 +1517,21 @@ class SimulationWorker(QObject):
         if not self._solid_batches:
             self.static_solids_updated.emit(
                 np.zeros((0, 3), dtype=np.float32),
-                np.zeros(0, dtype=np.float32))
+                np.zeros(0, dtype=np.float32),
+                np.zeros((0, 3), dtype=np.float32),
+                np.zeros(0, dtype=bool))
             return
         self._sync_static_solid_inventories()
         visible_positions = []
         visible_radii = []
+        visible_cells = []
+        visible_keys = []
         base_radius = self._solid_visual_radius()
         for batch in self._solid_batches:
+            # 火头对固相是按"化学单元 + 物质 key"记的，晶粒只带相名，
+            # 所以要经 SOLID_FUEL_BY_PHASE 反查回燃料 key 才能对上火头。
+            fuel = combustion.SOLID_FUEL_BY_PHASE.get(str(batch["phase"]))
+            fuel_key = fuel.key if fuel is not None else ""
             for pid in batch["ids"]:
                 int_pid = int(pid)
                 cell = int(batch["cell_by_pid"][int_pid])
@@ -1260,9 +1545,15 @@ class SimulationWorker(QObject):
                     continue
                 visible_positions.append(pos)
                 visible_radii.append(base_radius * float(np.cbrt(fraction)))
+                visible_cells.append(cell)
+                visible_keys.append(fuel_key)
+        rgb, burning = self.coupled_sim.get_solid_flame_rgb(
+            visible_cells, visible_keys)
         self.static_solids_updated.emit(
             np.asarray(visible_positions, dtype=np.float32).reshape(-1, 3),
-            np.asarray(visible_radii, dtype=np.float32))
+            np.asarray(visible_radii, dtype=np.float32),
+            np.asarray(rgb, dtype=np.float32).reshape(-1, 3),
+            np.asarray(burning, dtype=bool))
 
     @staticmethod
     def _bubble_radius_for_moles(moles: float) -> float:
@@ -1441,7 +1732,7 @@ class SimulationWorker(QObject):
                          max(float(mesh_system.boundary_min[1]) + radius,
                              float(pos[1])))
 
-    def _sync_bubble_inventories(self) -> None:
+    def _sync_bubble_inventories(self) -> Dict[Tuple[int, str], float]:
         groups = {}
         tracked_gas = list(self._bubbles) + list(
             self._pending_bubble_clusters)
@@ -1473,6 +1764,63 @@ class SimulationWorker(QObject):
                     gas["remaining_components"][name] = 0.0
                     if "piece_components" in gas:
                         gas["piece_components"][name] = 0.0
+        return {
+            key: sum(max(0.0, float(gas["remaining_components"][key[1]]))
+                     for gas in gas_items)
+            for key, gas_items in groups.items()
+        }
+
+    def _spawn_bubbles_for_inventory(
+            self, surface_y: float,
+            tracked: Optional[Dict[Tuple[int, str], float]] = None) -> None:
+        """化学层新生气体（分解/析出）→ 可见气泡。
+
+        只把"单元实际库存 − 已在气泡/待生成簇里登记的量"当作新气体，
+        因此手动投放（投放时已经同步建泡）不会被重复生成。气体量不到
+        一个最小气泡（半径 0.008 模拟单位）时先攒着，避免每帧刷小泡。
+        干单元或水面以上的气体直接排进顶空，不生成水下气泡。
+        """
+        inventories = getattr(self.coupled_sim, "_gas_comp_moles", None)
+        if inventories is None:
+            return
+        if tracked is None:
+            tracked = self._sync_bubble_inventories()
+        minimum_radius = max(float(CONFIG.PARTICLE_RADIUS) * 1.5, 0.008)
+        min_moles = max(
+            1.0e-9,
+            (4.0 / 3.0) * math.pi * (
+                minimum_radius * float(CONFIG.METERS_PER_UNIT)) ** 3
+            * 1000.0 / GAS_MOLAR_VOLUME_L)
+        counts = getattr(
+            getattr(self.coupled_sim, "chem_field", None), "cell_counts", None)
+        center = getattr(self.coupled_sim, "cell_center", None)
+        vent = getattr(self.coupled_sim, "vent_gas", None)
+        if center is None:
+            return
+        for cell, inventory in enumerate(inventories):
+            excess = {}
+            for name, moles in inventory.items():
+                extra = float(moles) - float(tracked.get((cell, str(name)), 0.0))
+                if extra > 0.0:
+                    excess[str(name)] = extra
+            if not excess:
+                continue
+            if sum(excess.values()) < min_moles:
+                continue
+            anchor = np.asarray(center(cell), dtype=np.float64)
+            dry = (counts is not None
+                   and int(counts[cell]) <= 0)
+            above = float(anchor[1]) >= float(surface_y) - minimum_radius
+            if dry or above:
+                if vent is not None:
+                    vent(int(cell), excess)
+                continue
+            children, _pieces = self._queue_bubble_cluster(
+                anchor, int(cell), excess)
+            if not children:
+                continue
+            self._constrain_bubble_cluster(children, surface_y)
+            self._bubbles.extend(children)
 
     def _vent_bubble(self, bubble: Dict) -> None:
         """气泡破散进空气：把它的剩余气体从化学单元库存里正式扣掉。
@@ -1558,7 +1906,7 @@ class SimulationWorker(QObject):
         if dt <= 0.0:
             self._emit_bubbles()
             return
-        self._sync_bubble_inventories()
+        tracked = self._sync_bubble_inventories()
         surface_y = self._water_surface_y()
         if surface_y is None:
             # 没有水就没有气泡；气体库存保留在化学场里，但不渲染成泡泡。
@@ -1584,6 +1932,10 @@ class SimulationWorker(QObject):
                 expanded.append(bubble)
         self._bubbles = expanded
         self._release_pending_bubble_clusters(surface_y)
+        # 化学步新生成的气体（分解/析出）在本帧变成可见气泡或直接排入顶空。
+        spawn = getattr(self, "_spawn_bubbles_for_inventory", None)
+        if spawn is not None:
+            spawn(surface_y, tracked)
 
         mesh_system = self.main_window.mesh_system
         bmin = np.asarray(mesh_system.boundary_min, dtype=np.float64)
@@ -1731,19 +2083,17 @@ class SimulationWorker(QObject):
             self.coupled_sim.relocate_solid_inventory(transfers)
 
     def _settle_solids(self, dt: float) -> None:
-        """对全部存活固体颗粒做一次竖直沉降。
+        """对全部存活固体颗粒做一次"落沙"沉降：重力下落 + 侧向滑塌。
 
-        模型（"落沙"）：颗粒只沿 y 走、x/z 保持不动（点阵每一列独立），
-        下方有其它存活颗粒或到地板就算被支撑，否则按重力下落、触底即停。
-        这样底层溶解后上层就依次往下塌，而不是悬在原地。
-
-        - 支撑判定：另一颗粒在本颗粒正下方水平距离 < SOLID_SUPPORT_HORIZ×
-          spacing、且其顶面低于本颗粒（按 y 升序处理，下面的一定先结算）。
-          水平阈值 0.8×spacing < spacing，刚好排除同层左右邻（它们间距正好
-          是 spacing），只保留"正上/正下"的竖直堆叠关系。
-        - 竖直速度按重力积分、封顶到 SOLID_TERMINAL_SPEED，落到支撑面即清零。
-          大 dt（多子步）时可能一步跨过好几层，但停靠高度用"支撑面"直接夹住，
-          不会穿透——不依赖扫描碰撞。
+        模型：
+        - 竖直：按重力积分、封顶到 SOLID_TERMINAL_SPEED；下方有其它存活
+          颗粒或地板就停在支撑面，触底即停，大 dt 也不会穿透。
+        - 侧向：在 8 个水平方向、1×spacing 处探测目标落点；目标支撑面比
+          当前低出 SOLID_SLIDE_DROP×spacing 以上时，朝最低方向侧移，单帧
+          不超过半格。底部溶解出空洞后上层会向侧面塌，而不是悬空竖直下坠；
+          平坦料面和一层台阶不触发（阈值 > 1 格），不会无故乱滑。
+        - 支撑查询用空间桶（桶宽 = spacing，扫 3×3），每颗只查附近，
+          颗粒多时是 O(N) 而不是 O(N²)。
         """
         mesh_system = self.main_window.mesh_system
         bmin = np.asarray(mesh_system.boundary_min, dtype=np.float64)
@@ -1755,6 +2105,12 @@ class SimulationWorker(QObject):
         min_y = float(bmin[1]) + radius
         top_limit = float(bmax[1]) - radius
         horiz2 = (self.SOLID_SUPPORT_HORIZ * spacing) ** 2
+        # 侧滑不能把颗粒推出墙粒子层：沿用出生点同一套墙距。
+        margin = self._spawn_wall_margin()
+        x_min = float(bmin[0]) + margin
+        x_max = float(bmax[0]) - margin
+        z_min = float(bmin[2]) + margin
+        z_max = float(bmax[2]) - margin
         # 已溶解颗粒的"坟场"：挪到域外一拳的角落。网格会把它们钳进边角单元，
         # 但它到任何水的距离都远大于支撑半径，于是完全不参与邻域求和。这样做
         # 是为了防止上层的存活颗粒落到"已死颗粒的原位"时两者边界粒子重合，
@@ -1782,25 +2138,75 @@ class SimulationWorker(QObject):
 
         if grains:
             # 按当前 y 升序，保证每颗颗粒结算支撑时，正下方那颗都已算完。
-            grains.sort(key=lambda g: g[0]["pos_by_pid"][g[1]][1])
+            grains.sort(key=lambda g: (
+                float(g[0]["pos_by_pid"][g[1]][1]), int(g[1])))
             g_acc = float(CONFIG.GRAVITY)
             term = self.SOLID_TERMINAL_SPEED
-            settled = []          # [(x, z, center_y)] 已结算的存活颗粒
+            probe = spacing * float(self.SOLID_SLIDE_PROBE)
+            slide_step_max = 0.5 * spacing
+            slide_drop = float(self.SOLID_SLIDE_DROP) * spacing
+            inv_cell = 1.0 / max(spacing, 1.0e-12)
+            bucket = {}
+            directions = []
+            for di in (-1.0, 0.0, 1.0):
+                for dj in (-1.0, 0.0, 1.0):
+                    if di == 0.0 and dj == 0.0:
+                        continue
+                    norm = math.hypot(di, dj)
+                    directions.append((di / norm, dj / norm))
+
+            def _key(x, z):
+                return (int(math.floor(x * inv_cell)),
+                        int(math.floor(z * inv_cell)))
+
+            def _register(x, z, y):
+                bucket.setdefault(_key(x, z), []).append((x, z, y))
+
+            def _support_at(x, z, y_limit):
+                """(x,z) 处不高于 y_limit 的最高支撑面。"""
+                ix, iz = _key(x, z)
+                best = floor_y
+                for ox in (-1, 0, 1):
+                    for oz in (-1, 0, 1):
+                        for sx, sz, sy in bucket.get((ix + ox, iz + oz), ()):
+                            if (x - sx) ** 2 + (z - sz) ** 2 < horiz2:
+                                cand = sy + spacing
+                                # 只认"顶面不高于 y_limit"的支撑：正常点阵里
+                                # 正下方那颗的顶面正好等于本颗粒 y（等于放行），
+                                # 下落中的更低（放行）；异常重合的高个子不能把
+                                # 本颗粒往上顶，直接忽略。
+                                if best < cand <= y_limit + 1.0e-6:
+                                    best = cand
+                return best
+
             for batch, int_pid, cell, vy in grains:
                 pos = batch["pos_by_pid"][int_pid]
-                x = float(pos[0])
+                x0 = float(pos[0])
                 y = float(pos[1])
-                z = float(pos[2])
-                rest_y = floor_y
-                for sx, sz, sy in settled:
-                    if (x - sx) ** 2 + (z - sz) ** 2 < horiz2:
-                        cand = sy + spacing
-                        # 只认"顶面不高于本颗粒当前y"的支撑：正常点阵里正下方
-                        # 那颗的顶面正好等于本颗粒 y（等于放行），下落中的更低
-                        # （放行）；但若两颗粒当前同高（异常重合），其顶面会在
-                        # 本颗粒之上，此时不能把它往上顶，直接忽略。
-                        if cand > rest_y and cand <= y + 1.0e-6:
-                            rest_y = cand
+                z0 = float(pos[2])
+                x = x0
+                z = z0
+                rest_y = _support_at(x, z, y)
+
+                # 侧滑：找 8 个方向里支撑面最低的一个；只有比当前支撑面
+                # 低出阈值（> 一格）才挪，平地与一层台阶保持稳定。
+                lowest = rest_y
+                slide_dir = None
+                for dx, dz in directions:
+                    tx = x + dx * probe
+                    tz = z + dz * probe
+                    if tx < x_min or tx > x_max or tz < z_min or tz > z_max:
+                        continue
+                    target_rest = _support_at(tx, tz, y)
+                    if target_rest < lowest:
+                        lowest = target_rest
+                        slide_dir = (dx, dz)
+                if slide_dir is not None and rest_y - lowest > slide_drop:
+                    step = min(self.SOLID_SLIDE_SPEED * dt, slide_step_max)
+                    x = float(np.clip(x + slide_dir[0] * step, x_min, x_max))
+                    z = float(np.clip(z + slide_dir[1] * step, z_min, z_max))
+                    rest_y = _support_at(x, z, y)
+
                 vy -= g_acc * dt
                 if vy < -term:
                     vy = -term
@@ -1814,12 +2220,14 @@ class SimulationWorker(QObject):
                 if new_y > top_limit:
                     new_y = top_limit
                     vy = 0.0
-                if abs(new_y - y) > 1.0e-9:
+                if (abs(new_y - y) > 1.0e-9
+                        or abs(x - x0) > 1.0e-12
+                        or abs(z - z0) > 1.0e-12):
                     new_pos = np.array([x, new_y, z], dtype=np.float64)
                     batch["pos_by_pid"][int_pid] = new_pos
                     moves[int_pid] = new_pos
                 batch["vel_by_pid"][int_pid] = vy
-                settled.append((x, z, new_y))
+                _register(x, z, new_y)
 
         if moves:
             if not hasattr(mesh_system, 'move_static_particles'):
@@ -1859,6 +2267,13 @@ class SimulationWorker(QObject):
     SOLID_TERMINAL_SPEED = 3.0        # unit/s ≈ 0.3 m/s
     # 支撑的水平作用范围（以 spacing 为单位，< 1 以排除同层左右邻）。
     SOLID_SUPPORT_HORIZ = 0.8
+    # 侧滑：在 8 个水平方向、1×spacing 处探测目标落点。目标支撑面比当前
+    # 低出 SOLID_SLIDE_DROP×spacing 以上才滑；阈值 > 1 使"一层台阶"保持
+    # 稳定，不会把整块料瞬间摊成一粒厚的薄饼，但溶解出两格以上的空洞时
+    # 上层会向侧面塌。侧移速度封顶 0.12 m/s、单帧不超过半格。
+    SOLID_SLIDE_PROBE = 1.0
+    SOLID_SLIDE_DROP = 1.02
+    SOLID_SLIDE_SPEED = 1.2           # unit/s ≈ 0.12 m/s
 
     # 侧墙安全间距。实测（Taichi/Akinci2012 边界粒子，+x 墙层在 x=0.78，
     # 静止密度 1000、容器中心孤立粒子 254）出生密度随"到墙粒子层的距离"
@@ -2048,6 +2463,10 @@ class CoupledSimulationMainWindow(QMainWindow):
     worker_chem_real_time_requested = Signal(bool)
     worker_liquid_concentration_requested = Signal(int, float)
     worker_grain_radius_requested = Signal(float)
+    worker_heater_requested = Signal(float, float, bool)
+    worker_vessel_requested = Signal(str, str)
+    worker_combustion_requested = Signal(bool, float)
+    worker_fire_requested = Signal(bool, float, float, float)
     worker_field_kind_requested = Signal(str)
     worker_field_amount_requested = Signal(bool)
     worker_particle_field_requested = Signal(str)
@@ -2077,6 +2496,9 @@ class CoupledSimulationMainWindow(QMainWindow):
         self.enable_ph_color_rendering = True  # 是否启用pH颜色渲染
         self.last_ph_data = None  # 缓存最后的pH数据
         self.last_particle_field = None
+        # 火焰覆盖层：worker 每帧发"哪些粒子在烧 + 火焰颜色"（引擎行序）
+        self._flame_rgb = np.zeros((0, 3), dtype=np.float64)
+        self._flame_mask = np.zeros(0, dtype=bool)
         self.particle_field = "ph"
         self.particle_log_scale = True
         self.field_amount = False
@@ -2092,6 +2514,34 @@ class CoupledSimulationMainWindow(QMainWindow):
         # 浓度表里缺席 = 没调过 = 用 phreeqc_config 的默认浓度。
         self._liquid_molarity: Dict[int, float] = {}
         self._grain_radius_mm = 0.0
+        # 热学/容器/燃烧设置的界面镜像（worker 重建后补发）。
+        # 默认：加热器关闭（300 W 待命）、开口玻璃罐、燃烧开启
+        # （按燃料自燃点；250°C 只是外部点火线取消勾选后的记忆值）。
+        self._heater_enabled = False
+        self._heater_power_w = 300.0
+        self._heater_region_fraction = 1.0
+        self._vessel_mode = "open"
+        self._vessel_preset = "glass_jar"
+        self._combustion_enabled = True
+        self._ignition_auto = True
+        # 火焰蔓延（火头层）默认参数，与 fire.py 的 DEFAULT_* 一致：
+        # 20 mm/s 的液面蔓延量级、火焰能到 12 mm、一次火花点亮 30 mm 半径。
+        self._fire_enabled = True
+        self._fire_spread_mm_s = fire.DEFAULT_SPREAD_SPEED_M_S * 1000.0
+        self._fire_reach_mm = fire.DEFAULT_REACH_M * 1000.0
+        self._fire_spark_mm = fire.DEFAULT_SPARK_RADIUS_M * 1000.0
+        self._ignition_threshold_c = 250.0
+        # 温度压力标签的警示配色只在状态变化时切换样式表（避免每帧重解析 CSS）
+        self._pressure_warn = False
+        self._vessel_burst_shown = False
+        # 相变累计量（分解 / H2O2 催化 / 析气 / 挥发 / 升华），只增不减用于界面展示
+        self._phase_totals = {
+            "decomposition_mol": 0.0,
+            "h2o2_decomposed_mol": 0.0,
+            "exsolved_gas_mol": 0.0,
+            "volatilized_mol": 0.0,
+            "sublimed_mol": 0.0,
+        }
         # 浓度控件当前对应的液体类型与其刻度范围（默认, 上限, 滑块下限）
         self._conc_fluid: Optional[int] = None
         self._conc_bounds: Tuple[float, float, float] = (0.0, 0.0, 0.0)
@@ -2279,8 +2729,7 @@ class CoupledSimulationMainWindow(QMainWindow):
 
         self.substance_tabs = QTabWidget()
         self._substance_lists = {}
-        for phase in (substances.PHASE_SOLID, substances.PHASE_LIQUID,
-                      substances.PHASE_GAS):
+        for phase in SUBSTANCE_PHASE_TABS:
             list_widget = QListWidget()
             list_widget.setSelectionMode(QListWidget.SingleSelection)
             list_widget.setMinimumHeight(190)
@@ -2391,8 +2840,7 @@ class CoupledSimulationMainWindow(QMainWindow):
         return dock
 
     def _on_substance_tab_changed(self, index: int):
-        phase = (substances.PHASE_SOLID, substances.PHASE_LIQUID,
-                 substances.PHASE_GAS)[index]
+        phase = SUBSTANCE_PHASE_TABS[index]
         list_widget = self._substance_lists[phase]
         item = list_widget.currentItem()
         if item is None or not (item.flags() & Qt.ItemIsEnabled):
@@ -2410,8 +2858,7 @@ class CoupledSimulationMainWindow(QMainWindow):
         substance = substances.substance_by_key(str(key))
         if not substance.is_placeable:
             return
-        phase_index = (substances.PHASE_SOLID, substances.PHASE_LIQUID,
-                       substances.PHASE_GAS).index(substance.phase)
+        phase_index = SUBSTANCE_PHASE_TABS.index(substance.phase)
         with QSignalBlocker(self.substance_tabs):
             self.substance_tabs.setCurrentIndex(phase_index)
         list_widget = self._substance_lists[substance.phase]
@@ -2479,6 +2926,11 @@ class CoupledSimulationMainWindow(QMainWindow):
         if hasattr(self, 'grain_radius_spin'):
             self.grain_radius_spin.setEnabled(
                 substance.phase == substances.PHASE_SOLID)
+        # 工具（点火）不是物质，"投多少克/摩尔"对它没有意义
+        if hasattr(self, 'substance_grams_spin'):
+            is_tool = substance.phase == substances.PHASE_TOOL
+            self.substance_grams_spin.setEnabled(not is_tool)
+            self.substance_moles_spin.setEnabled(not is_tool)
         if hasattr(self, 'opengl_widget'):
             self.opengl_widget.set_substance_selection(
                 substance.key, float(self.substance_moles_spin.value()))
@@ -2620,7 +3072,176 @@ class CoupledSimulationMainWindow(QMainWindow):
         speed_layout.addWidget(self.speed_label)
         speed_group.setLayout(speed_layout)
         layout.addWidget(speed_group)
-        
+
+        # 温度与容器
+        thermal_group = QGroupBox("温度与容器")
+        thermal_layout = QGridLayout()
+
+        self.heater_check = QCheckBox("底部加热器")
+        self.heater_check.setChecked(self._heater_enabled)
+        self.heater_check.setToolTip(
+            "在烧杯底部居中区域按指定功率加热；温度上限 "
+            f"{MAX_TEMPERATURE_C:.0f}°C（化学平衡仍按 PHREEQC 可信的 "
+            f"{CHEM_MAX_TEMPERATURE_C:.0f}°C 计算）。\n"
+            "加热会同时影响化学反应速率与沸腾/蒸发。")
+        thermal_layout.addWidget(self.heater_check, 0, 0)
+
+        self.heater_power_spin = QDoubleSpinBox()
+        self.heater_power_spin.setRange(0.0, 5000.0)
+        self.heater_power_spin.setDecimals(0)
+        self.heater_power_spin.setSingleStep(50.0)
+        self.heater_power_spin.setValue(self._heater_power_w)
+        self.heater_power_spin.setSuffix(" W")
+        self.heater_power_spin.setToolTip("加热功率；0 W 等同于关闭。")
+        thermal_layout.addWidget(self.heater_power_spin, 0, 1)
+
+        thermal_layout.addWidget(QLabel("加热区域:"), 1, 0)
+        self.heater_region_combo = QComboBox()
+        for frac, text in ((1.0, "100%（全底）"), (0.75, "75%"),
+                           (0.5, "50%"), (0.25, "25%")):
+            self.heater_region_combo.addItem(text, frac)
+        self.heater_region_combo.setCurrentIndex(0)
+        self.heater_region_combo.setToolTip("按底面积占比居中选择加热区域。")
+        thermal_layout.addWidget(self.heater_region_combo, 1, 1)
+
+        self.vessel_closed_check = QCheckBox("密封容器")
+        self.vessel_closed_check.setChecked(self._vessel_mode == "closed")
+        self.vessel_closed_check.setToolTip(
+            "打开：气体直接逸出，压力恒为环境压力。\n"
+            "密封：气体留在顶空，压力按 0D 理想气体累积；超过耐压极限会碎裂。")
+        thermal_layout.addWidget(self.vessel_closed_check, 2, 0)
+
+        self.vessel_preset_combo = QComboBox()
+        for key, preset in VESSEL_PRESETS.items():
+            self.vessel_preset_combo.addItem(
+                f"{preset.label}（{preset.pressure_limit_bar:g} bar）", key)
+        self.vessel_preset_combo.setCurrentIndex(0)
+        self.vessel_preset_combo.setEnabled(self._vessel_mode == "closed")
+        self.vessel_preset_combo.setToolTip("密封容器的耐压极限与顶空体积预设。")
+        thermal_layout.addWidget(self.vessel_preset_combo, 2, 1)
+        # 初始值设完再连信号，避免构造期触发依赖其他控件的槽。
+        self.heater_check.toggled.connect(self.on_heater_changed)
+        self.heater_power_spin.valueChanged.connect(self.on_heater_changed)
+        self.heater_region_combo.currentIndexChanged.connect(
+            self.on_heater_changed)
+        self.vessel_closed_check.toggled.connect(self.on_vessel_changed)
+        self.vessel_preset_combo.currentIndexChanged.connect(
+            self.on_vessel_changed)
+
+        thermal_group.setLayout(thermal_layout)
+        layout.addWidget(thermal_group)
+
+        # 燃烧 / 热解
+        combustion_group = QGroupBox("燃烧 / 热解")
+        combustion_layout = QGridLayout()
+
+        self.combustion_check = QCheckBox("启用燃烧与热解")
+        self.combustion_check.setChecked(self._combustion_enabled)
+        self.combustion_check.setToolTip(
+            "到达点火温度才燃烧；无氧时高温热解。\n"
+            "密封容器中燃烧过快（气体份额速率 ≥0.25 s⁻¹ 或升压 ≥1 bar/s）\n"
+            "判定为爆燃，烧杯碎裂、实验失败。")
+        combustion_layout.addWidget(self.combustion_check, 0, 0, 1, 2)
+
+        self.ignition_auto_check = QCheckBox("按燃料自燃点（推荐）")
+        self.ignition_auto_check.setChecked(self._ignition_auto)
+        _autoignition_list = "、".join(
+            f"{spec.name} {spec.ignition_c:g}°C"
+            for spec in combustion.FUELS.values())
+        self.ignition_auto_check.setToolTip(
+            "勾选：每种燃料到达自己的自燃点点火。\n"
+            f"当前登记的燃料：{_autoignition_list}。\n"
+            "取消勾选：启用外部点火线（持续存在的火花/明火），\n"
+            "可以点燃自燃点以下的燃料，但不能阻止燃料在自燃点自己烧起来。")
+        combustion_layout.addWidget(self.ignition_auto_check, 1, 0, 1, 2)
+
+        combustion_layout.addWidget(QLabel("外部点火线:"), 2, 0)
+        self.ignition_threshold_spin = QDoubleSpinBox()
+        self.ignition_threshold_spin.setRange(25.0, 1000.0)
+        self.ignition_threshold_spin.setDecimals(0)
+        self.ignition_threshold_spin.setSingleStep(10.0)
+        self.ignition_threshold_spin.setValue(self._ignition_threshold_c)
+        self.ignition_threshold_spin.setSuffix(" °C")
+        self.ignition_threshold_spin.setToolTip(
+            "外部点火线：实际点火温度 = min(该值, 燃料自燃点)。\n"
+            "只在取消\"按燃料自燃点\"后生效。")
+        self.ignition_threshold_spin.setEnabled(
+            self._combustion_enabled and not self._ignition_auto)
+        combustion_layout.addWidget(self.ignition_threshold_spin, 2, 1)
+        self.combustion_check.toggled.connect(self.on_combustion_changed)
+        self.ignition_auto_check.toggled.connect(self.on_combustion_changed)
+        self.ignition_threshold_spin.valueChanged.connect(
+            self.on_combustion_changed)
+
+        combustion_group.setLayout(combustion_layout)
+        layout.addWidget(combustion_group)
+
+        # 火焰蔓延（火头层）
+        fire_group = QGroupBox("火焰蔓延")
+        fire_layout = QGridLayout()
+
+        self.fire_check = QCheckBox("启用火焰蔓延")
+        self.fire_check.setChecked(self._fire_enabled)
+        self.fire_check.setToolTip(
+            "温度场被限制在 300 °C 以内，而燃料自燃点在 232–651 °C：\n"
+            "光靠加热永远点不着下一颗，所以"
+            "「火烧到哪里」是一份独立状态。\n"
+            "火花点火后，火头按下面的延烧速度把邻居点亮，\n"
+            "烧到的单元里的燃料无视温度直接烧（点燃 ≠ 自燃）。\n"
+            "邻域升温由燃烧放热经温度场传导，不额外造热度。")
+        fire_layout.addWidget(self.fire_check, 0, 0, 1, 2)
+
+        fire_layout.addWidget(QLabel("延烧速度:"), 1, 0)
+        self.fire_spread_spin = QDoubleSpinBox()
+        self.fire_spread_spin.setRange(0.0, 500.0)
+        self.fire_spread_spin.setDecimals(1)
+        self.fire_spread_spin.setSingleStep(5.0)
+        self.fire_spread_spin.setValue(self._fire_spread_mm_s)
+        self.fire_spread_spin.setSuffix(" mm/s")
+        self.fire_spread_spin.setToolTip(
+            "火焰前沿在燃料表面推进的速度。\n"
+            "第 k 颗邻居的着火时间 ≈ 距离 / 该速度（0 = 只灭不蔓延）。\n"
+            "实测：2 mm 间距、20 mm/s → 0.1 s 跳一颗。")
+        fire_layout.addWidget(self.fire_spread_spin, 1, 1)
+
+        fire_layout.addWidget(QLabel("火焰半径:"), 2, 0)
+        self.fire_reach_spin = QDoubleSpinBox()
+        self.fire_reach_spin.setRange(1.0, 200.0)
+        self.fire_reach_spin.setDecimals(1)
+        self.fire_reach_spin.setSingleStep(2.0)
+        self.fire_reach_spin.setValue(self._fire_reach_mm)
+        self.fire_reach_spin.setSuffix(" mm")
+        self.fire_reach_spin.setToolTip(
+            "火头能够到多远：只有这个半径内的燃料会被预热/点燃。\n"
+            "粒子间距约 2 mm，取 8–20 mm 会连成一片火焰。")
+        fire_layout.addWidget(self.fire_reach_spin, 2, 1)
+
+        fire_layout.addWidget(QLabel("火花半径:"), 3, 0)
+        self.fire_spark_spin = QDoubleSpinBox()
+        self.fire_spark_spin.setRange(1.0, 300.0)
+        self.fire_spark_spin.setDecimals(1)
+        self.fire_spark_spin.setSingleStep(5.0)
+        self.fire_spark_spin.setValue(self._fire_spark_mm)
+        self.fire_spark_spin.setSuffix(" mm")
+        self.fire_spark_spin.setToolTip(
+            "一次火花（明火）当场点着的范围。\n"
+            "之后的蔓延距离由延烧速度和火焰半径决定。")
+        fire_layout.addWidget(self.fire_spark_spin, 3, 1)
+
+        fire_hint = QLabel("点火：在物质库「工具」页选中「点火（火花）」，"
+                           "再左键点击 3D 烧杯内任意位置。")
+        fire_hint.setWordWrap(True)
+        fire_hint.setStyleSheet("color:#bdbdbd; font-size:10px;")
+        fire_layout.addWidget(fire_hint, 4, 0, 1, 2)
+
+        self.fire_check.toggled.connect(self.on_fire_changed)
+        self.fire_spread_spin.valueChanged.connect(self.on_fire_changed)
+        self.fire_reach_spin.valueChanged.connect(self.on_fire_changed)
+        self.fire_spark_spin.valueChanged.connect(self.on_fire_changed)
+
+        fire_group.setLayout(fire_layout)
+        layout.addWidget(fire_group)
+
         # 仿真状态显示
         status_group = QGroupBox("仿真状态")
         status_layout = QGridLayout()
@@ -2640,7 +3261,49 @@ class CoupledSimulationMainWindow(QMainWindow):
         status_layout.addWidget(QLabel("化学时间:"), 1, 2)
         self.chem_time_label = QLabel("0s")
         status_layout.addWidget(self.chem_time_label, 1, 3)
-        
+
+        status_layout.addWidget(QLabel("最高温度:"), 2, 0)
+        self.temperature_label = QLabel("25.0 °C")
+        status_layout.addWidget(self.temperature_label, 2, 1)
+
+        status_layout.addWidget(QLabel("容器压力:"), 2, 2)
+        self.pressure_label = QLabel("1.01 bar")
+        status_layout.addWidget(self.pressure_label, 2, 3)
+
+        status_layout.addWidget(QLabel("燃烧放热:"), 3, 0)
+        self.combustion_heat_label = QLabel("0 W")
+        status_layout.addWidget(self.combustion_heat_label, 3, 1)
+
+        status_layout.addWidget(QLabel("容器状态:"), 3, 2)
+        self.vessel_state_label = QLabel("开口")
+        status_layout.addWidget(self.vessel_state_label, 3, 3)
+
+        status_layout.addWidget(QLabel("在烧燃料:"), 4, 0)
+        self.combustion_fuel_label = QLabel("无")
+        self.combustion_fuel_label.setToolTip(
+            "本帧各燃料的消耗速率（含高温热解）。只在确实有燃料被消耗时显示。")
+        status_layout.addWidget(self.combustion_fuel_label, 4, 1, 1, 3)
+
+        status_layout.addWidget(QLabel("相变累计:"), 5, 0)
+        self.phase_transition_label = QLabel("无")
+        self.phase_transition_label.setToolTip(
+            "热分解 / H2O2 催化分解 / 溶解气体析出 / 挥发离开液相的累计摩尔数。")
+        status_layout.addWidget(self.phase_transition_label, 5, 1, 1, 3)
+
+        status_layout.addWidget(QLabel("火焰前沿:"), 6, 0)
+        self.fire_label = QLabel("无火")
+        self.fire_label.setToolTip(
+            "火头层统计：正在燃烧的燃料粒子数与单元数。\n"
+            "粒子按焰色上色（黑体色温 + 燃料本色 + 焰色反应离子）。")
+        status_layout.addWidget(self.fire_label, 6, 1, 1, 3)
+
+        status_layout.addWidget(QLabel("现象:"), 7, 0)
+        self.observation_label = QLabel("无")
+        self.observation_label.setToolTip(
+            "本帧化学层判定发生的可见现象（升华、显色、气-气化合）。\n"
+            "谁发生由化学决定，这里只照抄文案，不参与判断。")
+        status_layout.addWidget(self.observation_label, 7, 1, 1, 3)
+
         status_group.setLayout(status_layout)
         layout.addWidget(status_group)
         
@@ -2709,20 +3372,20 @@ class CoupledSimulationMainWindow(QMainWindow):
         self.chem_dt_spinbox.setValue(float(self._chem_dt))
         self.chem_dt_spinbox.setSuffix(" s")
         self.chem_dt_spinbox.setToolTip(
-            "关掉下面那个\"化学时间＝真实时间\"开关后才用这个固定步长。\n"
-            "自动模式下它只作为第一帧化学步的兜底值。")
+            "关掉下面那个\"化学时间＝物理时间\"开关后才用这个固定步长。\n"
+            "自动模式下它只作为第一帧化学步（还没有累计物理时间）的兜底值。")
         self.chem_dt_spinbox.valueChanged.connect(self.on_chem_dt_changed)
         chem_step_layout.addWidget(self.chem_dt_spinbox, 1, 1)
 
-        # 化学时间口径：默认按真实墙钟推进（用户裁决"化学改成实际时间"）。
-        self.chem_real_time_check = QCheckBox("化学时间＝真实时间（自动）")
+        # 化学时间口径：默认跟随物理累计时间（物理是主时钟）。
+        self.chem_real_time_check = QCheckBox("化学时间＝物理时间（自动）")
         self.chem_real_time_check.setChecked(bool(self._chem_real_time))
         self.chem_real_time_check.setToolTip(
-            "勾选：每次化学步推进\"距上次化学步真实过了多少秒\"，所以化学时间和\n"
-            "你看的时间一致，换机器、改粒子数、改化学步频率都不会改变化学快慢。\n"
-            "实测定长 0.067 s 在轻负载下会跑到 19.4 步/s（化学时间 = 墙钟 1.30 倍），\n"
-            "固定步长跟不上，所以默认走自动。\n"
-            "取消勾选：改用上面的固定步长，便于复现实验。")
+            "勾选：每个物理步把实际 dt（CFL 截断后）累加，化学步用累计值作为\n"
+            "chem_dt。化学和物理共用同一个时钟，换机器、改粒子数都不会产生时差。\n"
+            "注意物理本身受 CFL 限制，60FPS/3 子步约 0.285× 实时，所以化学时间\n"
+            "也会按同样倍率慢于墙钟——这是物理一致性的代价。\n"
+            "取消勾选：改用上面的固定步长，便于快速复现实验。")
         self.chem_real_time_check.toggled.connect(self.on_chem_real_time_toggled)
         chem_step_layout.addWidget(self.chem_real_time_check, 2, 0, 1, 2)
 
@@ -2780,7 +3443,7 @@ class CoupledSimulationMainWindow(QMainWindow):
         self.worker_chem_dt_requested.emit(self._chem_dt)
 
     def on_chem_real_time_toggled(self, enabled: bool) -> None:
-        """化学时间口径：自动（=真实墙钟）或手动固定步长。"""
+        """化学时间口径：自动（=物理累计时间）或手动固定步长。"""
         self._chem_real_time = bool(enabled)
         self.chem_dt_spinbox.setEnabled(not self._chem_real_time)
         if self._chem_real_time:
@@ -2944,13 +3607,14 @@ class CoupledSimulationMainWindow(QMainWindow):
         inventory_group.setLayout(inventory_layout)
         layout.addWidget(inventory_group)
 
-        viz_group = QGroupBox("化学空间分布")
+        viz_group = QGroupBox("空间分布图（化学 / 温度）")
         viz_layout = QVBoxLayout()
         field_controls = QHBoxLayout()
         field_controls.addWidget(QLabel("分布指标:"))
         self.field_combo = QComboBox()
         self.field_combo.addItem("自动溶质", "solute")
         self.field_combo.addItem("pH", "ph")
+        self.field_combo.addItem("温度场 (°C)", "temperature")
         self.field_combo.currentIndexChanged.connect(
             self._on_distribution_field_changed)
         field_controls.addWidget(self.field_combo, 1)
@@ -3095,6 +3759,7 @@ class CoupledSimulationMainWindow(QMainWindow):
     _FIELD_LABELS = {
         "solute": "自动溶质",
         "ph": "pH",
+        "temperature": "温度 (°C，柱内最高)",
         "H+": "H⁺",
         "OH-": "OH⁻",
         "Na+": "Na⁺",
@@ -3122,7 +3787,8 @@ class CoupledSimulationMainWindow(QMainWindow):
         components = [str(name) for name in self.rm.GetComponents()
                       if str(name) not in {"H", "O", "Charge"}]
         species = selected_output_species(self.rm.GetSelectedOutputHeadings())
-        field_items = ([("自动溶质", "solute"), ("pH", "ph")]
+        field_items = ([("自动溶质", "solute"), ("pH", "ph"),
+                        ("温度场 (°C)", "temperature")]
                        + [(self._field_display_name(name), name)
                           for name in components]
                        + [(self._field_display_name(name), name)
@@ -3152,7 +3818,8 @@ class CoupledSimulationMainWindow(QMainWindow):
         kind = self.field_combo.currentData()
         if not kind:
             return
-        if kind == "ph" and self.field_mode_combo.currentData():
+        # pH 和温度都不是"物质量"，选它们时把显示口径强制回浓度
+        if kind in ("ph", "temperature") and self.field_mode_combo.currentData():
             blocker = QSignalBlocker(self.field_mode_combo)
             self.field_mode_combo.setCurrentIndex(0)
             del blocker
@@ -3163,7 +3830,7 @@ class CoupledSimulationMainWindow(QMainWindow):
 
     def _on_distribution_mode_changed(self):
         amount = bool(self.field_mode_combo.currentData())
-        if self.field_combo.currentData() == "ph":
+        if self.field_combo.currentData() in ("ph", "temperature"):
             amount = False
         self.field_amount = amount
         self._update_field_label(self.field_combo.currentData(), amount)
@@ -3222,6 +3889,9 @@ class CoupledSimulationMainWindow(QMainWindow):
                     for name, value in sorted(inventory.get("solid", {}).items()))
         rows.extend(("气相", name, value, "mol")
                     for name, value in sorted(inventory.get("gas", {}).items()))
+        rows.extend(("气相（顶空）", name, value, "mol")
+                    for name, value in sorted(
+                        inventory.get("headspace", {}).items()))
         self.inventory_table.setRowCount(len(rows))
         for row, (phase, name, value, unit) in enumerate(rows):
             for col, text in enumerate((phase, name, f"{value:.6g}", unit)):
@@ -3229,12 +3899,16 @@ class CoupledSimulationMainWindow(QMainWindow):
                 if col == 2:
                     item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
                 self.inventory_table.setItem(row, col, item)
+        headspace_total = float(inventory.get("headspace_total_mol", 0.0))
+        headspace_note = (f"（顶空 {headspace_total:.6g}）"
+                          if headspace_total > 0.0 else "")
         self.inventory_summary.setText(
             f"{inventory.get('particle_count', 0)} 个粒子 · "
             f"{inventory.get('occupied_cells', 0)} 个含水化学单元 · "
             f"水 {inventory.get('water_mass_kg', 0.0):.6g} kg · "
             f"固相 {inventory.get('solid_total_mol', 0.0):.6g} mol · "
-            f"气相 {inventory.get('gas_total_mol', 0.0):.6g} mol")
+            f"气相 {inventory.get('gas_total_mol', 0.0):.6g} mol"
+            f"{headspace_note}")
 
     @Slot(str, np.ndarray)
     def on_particle_field_updated(self, kind: str, values: np.ndarray):
@@ -3243,6 +3917,20 @@ class CoupledSimulationMainWindow(QMainWindow):
         self.last_particle_field = (np.asarray(values, dtype=np.float64).copy()
                                     if values is not None else None)
         self._update_particle_color_legend()
+        self._apply_particle_colors()
+
+    @Slot(np.ndarray, np.ndarray)
+    def on_particle_flame_updated(self, rgb: np.ndarray, mask: np.ndarray):
+        """记住"哪些粒子在烧、烧成什么颜色"，然后重画粒子。"""
+        rgb = np.asarray(rgb, dtype=np.float64)
+        mask = np.asarray(mask, dtype=bool)
+        self._flame_rgb = rgb if rgb.ndim == 2 and rgb.shape[1] == 3 \
+            else np.zeros((0, 3), dtype=np.float64)
+        self._flame_mask = mask if mask.ndim == 1 else np.zeros(0, dtype=bool)
+        self._apply_particle_colors()
+
+    def _apply_particle_colors(self) -> None:
+        """化学着色 + 火焰覆盖 = 最终粒子颜色（两者谁后到都会重画）。"""
         if not hasattr(self, "opengl_renderer") or self.opengl_renderer is None:
             return
         if not hasattr(self, "opengl_widget") or not self.opengl_widget.isValid():
@@ -3259,6 +3947,14 @@ class CoupledSimulationMainWindow(QMainWindow):
             else:
                 colors = self.opengl_renderer.convert_concentration_to_color(
                     subset, log_scale=self.particle_log_scale)
+            colors = np.asarray(colors, dtype=np.float64)
+            burning = self._flame_mask[:count]
+            if burning.size == count and np.any(burning):
+                # 在烧的粒子改画火焰颜色（黑体色温 + 燃料本色 + 焰色反应离子），
+                # 化学浓度色让位：火苗本来就把底下的液体盖住了。
+                rgb = self._flame_rgb[:count][burning]
+                if rgb.shape[0] == int(burning.sum()):
+                    colors[burning] = np.clip(rgb, 0.0, 1.0)
             self.safe_update_particle_colors(colors)
             self.opengl_widget.update()
         except Exception as e:
@@ -3859,8 +4555,11 @@ class CoupledSimulationMainWindow(QMainWindow):
         self.simulation_worker.concentration_updated.connect(self.on_concentration_update)
         self.simulation_worker.field_metadata_updated.connect(self.on_field_metadata_updated)
         self.simulation_worker.particle_field_updated.connect(self.on_particle_field_updated)
+        self.simulation_worker.particle_flame_updated.connect(self.on_particle_flame_updated)
         self.simulation_worker.inventory_updated.connect(self.on_inventory_updated)
         self.simulation_worker.error_occurred.connect(self.on_simulation_error)
+        self.simulation_worker.experiment_failed.connect(
+            self.on_experiment_failed)
         self.simulation_worker.simulation_initialized.connect(self.on_simulation_initialized)
         self.simulation_worker.particles_updated.connect(self.on_particles_updated)
         self.simulation_worker.static_solids_updated.connect(
@@ -3893,6 +4592,14 @@ class CoupledSimulationMainWindow(QMainWindow):
             self.simulation_worker.set_liquid_molarity, Qt.QueuedConnection)
         self.worker_grain_radius_requested.connect(
             self.simulation_worker.set_solid_grain_radius, Qt.QueuedConnection)
+        self.worker_heater_requested.connect(
+            self.simulation_worker.set_heater, Qt.QueuedConnection)
+        self.worker_vessel_requested.connect(
+            self.simulation_worker.set_vessel, Qt.QueuedConnection)
+        self.worker_combustion_requested.connect(
+            self.simulation_worker.set_combustion, Qt.QueuedConnection)
+        self.worker_fire_requested.connect(
+            self.simulation_worker.set_fire, Qt.QueuedConnection)
         self.worker_field_kind_requested.connect(
             self.simulation_worker.set_field_kind, Qt.QueuedConnection)
         self.worker_field_amount_requested.connect(
@@ -3913,6 +4620,18 @@ class CoupledSimulationMainWindow(QMainWindow):
         for fluid_type, molarity in sorted(self._liquid_molarity.items()):
             self.worker_liquid_concentration_requested.emit(fluid_type, molarity)
         self.worker_grain_radius_requested.emit(self._grain_radius_mm)
+        # 加热/容器/燃烧设置在界面构建时就有默认值，这里一并补发。
+        self.worker_heater_requested.emit(
+            self._heater_power_w, self._heater_region_fraction,
+            self._heater_enabled)
+        self.worker_vessel_requested.emit(
+            self._vessel_mode, self._vessel_preset)
+        self.worker_combustion_requested.emit(
+            self._combustion_enabled,
+            math.inf if self._ignition_auto else self._ignition_threshold_c)
+        self.worker_fire_requested.emit(
+            self._fire_enabled, self._fire_spread_mm_s,
+            self._fire_reach_mm, self._fire_spark_mm)
         # init_ui 阶段 worker 还不存在，场景里选的分布图指标没发出去；这里补发。
         if self.current_scenario is not None:
             self.worker_field_kind_requested.emit(self.current_scenario.field_kind)
@@ -4021,10 +4740,15 @@ class CoupledSimulationMainWindow(QMainWindow):
         name = self._field_display_name(kind)
         if kind == "solute":
             name = "自动溶质"
-        unit = ("（物质量 mol）" if amount else
-                "（pH）" if kind == "ph" else "（浓度 mol/kgw）")
+        if kind == "temperature":
+            # 显示名里已带 °C，再挂浓度后缀就成了"温度（浓度 mol/kgw）"
+            unit, value_range = "", TEMPERATURE_FIELD_RANGE_C
+        else:
+            value_range = None
+            unit = ("（pH）" if kind == "ph" else
+                    "（物质量 mol）" if amount else "（浓度 mol/kgw）")
         if hasattr(self, 'concentration_viz') and self.concentration_viz is not None:
-            self.concentration_viz.set_field_label(name + unit)
+            self.concentration_viz.set_field_label(name + unit, value_range)
 
     def _rebuild_fluid_desc_labels(self, allowed: List[int]):
         """按场景的液体白名单重建右侧"液体类型"说明行。"""
@@ -4131,10 +4855,35 @@ class CoupledSimulationMainWindow(QMainWindow):
         self.particle_label.setText("0")
         self.chem_step_label.setText("否")
         self.chem_time_label.setText("0s")
+        self.temperature_label.setText("25.0 °C")
+        self.pressure_label.setText("1.01 bar（开口）")
+        self.combustion_heat_label.setText("0 W")
+        self.combustion_fuel_label.setText("无")
+        self.fire_label.setText("无火")
+        self.fire_label.setStyleSheet("")
+        self._fire_warn = False
+        self.vessel_state_label.setText("开口")
+        self._pressure_warn = False
+        self._vessel_burst_shown = False
+        self._phase_totals = {
+            "decomposition_mol": 0.0,
+            "h2o2_decomposed_mol": 0.0,
+            "exsolved_gas_mol": 0.0,
+            "volatilized_mol": 0.0,
+            "sublimed_mol": 0.0,
+        }
+        if hasattr(self, "phase_transition_label"):
+            self.phase_transition_label.setText("无")
+        if hasattr(self, "observation_label"):
+            self.observation_label.setText("无")
+        self.pressure_label.setStyleSheet("")
+        self.vessel_state_label.setStyleSheet("")
         
         # 清除浓度可视化
         self.concentration_viz.clear()
         self.last_particle_field = None
+        self._flame_rgb = np.zeros((0, 3), dtype=np.float64)
+        self._flame_mask = np.zeros(0, dtype=bool)
         self.inventory_table.setRowCount(0)
         self.inventory_summary.setText("等待仿真数据...")
         self._update_particle_color_legend()
@@ -4199,7 +4948,77 @@ class CoupledSimulationMainWindow(QMainWindow):
         self.speed_label.setText(f"{speed:.1f}x")
         if self.simulation_worker:
             self.worker_speed_requested.emit(speed)
-    
+
+    def on_heater_changed(self, *args):
+        """底部加热器控件变化：镜像状态并排队发给 worker。"""
+        self._heater_enabled = self.heater_check.isChecked()
+        self._heater_power_w = float(self.heater_power_spin.value())
+        data = self.heater_region_combo.currentData()
+        self._heater_region_fraction = (
+            float(data) if data is not None else 1.0)
+        self.worker_heater_requested.emit(
+            self._heater_power_w, self._heater_region_fraction,
+            self._heater_enabled)
+
+    def on_vessel_changed(self, *args):
+        """容器开口/密封与预设变化：镜像状态并排队发给 worker。"""
+        self._vessel_mode = (
+            "closed" if self.vessel_closed_check.isChecked() else "open")
+        key = self.vessel_preset_combo.currentData()
+        if key:
+            self._vessel_preset = str(key)
+        self.vessel_preset_combo.setEnabled(self._vessel_mode == "closed")
+        self.worker_vessel_requested.emit(
+            self._vessel_mode, self._vessel_preset)
+
+    def on_combustion_changed(self, *args):
+        """燃烧开关/点火口径变化：镜像状态并排队发给 worker。"""
+        self._combustion_enabled = self.combustion_check.isChecked()
+        self._ignition_auto = self.ignition_auto_check.isChecked()
+        self._ignition_threshold_c = float(
+            self.ignition_threshold_spin.value())
+        self.ignition_threshold_spin.setEnabled(
+            self._combustion_enabled and not self._ignition_auto)
+        line = (math.inf if self._ignition_auto
+                else self._ignition_threshold_c)
+        self.worker_combustion_requested.emit(
+            self._combustion_enabled, line)
+
+    def on_fire_changed(self, *args):
+        """火焰蔓延开关/参数变化：镜像状态并排队发给 worker。"""
+        self._fire_enabled = self.fire_check.isChecked()
+        self._fire_spread_mm_s = float(self.fire_spread_spin.value())
+        self._fire_reach_mm = float(self.fire_reach_spin.value())
+        self._fire_spark_mm = float(self.fire_spark_spin.value())
+        for widget in (self.fire_spread_spin, self.fire_reach_spin,
+                       self.fire_spark_spin):
+            widget.setEnabled(self._fire_enabled)
+        self.worker_fire_requested.emit(
+            self._fire_enabled, self._fire_spread_mm_s,
+            self._fire_reach_mm, self._fire_spark_mm)
+
+    def _update_fire_status(self, stats: dict) -> None:
+        """火焰前沿读数：本帧在烧的燃料粒子数与单元数（0 就是真没火）。"""
+        if not stats.get("fire_enabled", False):
+            text, hot = "未启用（勾选「火焰蔓延」后生效）", False
+        else:
+            particles = int(stats.get("burning_particles", 0) or 0)
+            cells = int(stats.get("burning_cells", 0) or 0)
+            if particles or cells:
+                text = f"{particles} 颗燃料粒子 · {cells} 个燃料单元在烧"
+                hot = True
+            elif stats.get("oxygen_starved"):
+                text = "缺氧熄灭"
+                hot = False
+            else:
+                text = "无火（物质库「工具 → 点火」后点击烧杯）"
+                hot = False
+        self.fire_label.setText(text)
+        if hot != getattr(self, "_fire_warn", False):
+            self._fire_warn = hot
+            self.fire_label.setStyleSheet(
+                "color: #ff8a34; font-weight: bold;" if hot else "")
+
     @Slot(dict)
     def on_simulation_update(self, stats: dict):
         """处理仿真更新"""
@@ -4208,22 +5027,126 @@ class CoupledSimulationMainWindow(QMainWindow):
         self.particle_label.setText(str(stats.get("n_particles", 0)))
         self.chem_step_label.setText("是" if stats.get("chemical_step", False) else "否")
         self.chem_time_label.setText(f"{stats.get('chem_time', 0):.1f}s")
-        # 自动模式把本帧实际用的化学步长显示出来，用户能看到它确实在跟着墙钟变
+        # 自动模式把本帧实际用的化学步长显示出来，用户能看到它跟着物理累计时间变
         dt_used = stats.get("chem_dt_used")
         if self._chem_real_time and isinstance(dt_used, (int, float)) and dt_used > 0:
             self.chem_dt_auto_label.setText(
-                f"自动值: {float(dt_used) * 1000:.0f} ms/化学步"
-                f"（≈{1.0 / float(dt_used):.1f} 步/s，化学时间＝墙钟时间）")
+                f"自动值: {float(dt_used) * 1000:.1f} ms/化学步"
+                f"（≈{1.0 / float(dt_used):.1f} 步/s，化学时间＝物理时间）")
+
+        # 温度 / 压力 / 燃烧读数
+        t_max = stats.get("temperature_max_c")
+        if isinstance(t_max, (int, float)) and np.isfinite(t_max):
+            suffix = "（已达上限）" if stats.get("temperature_limited") else ""
+            self.temperature_label.setText(f"{float(t_max):.1f} °C{suffix}")
+
+        p_bar = stats.get("vessel_pressure_bar")
+        limit = stats.get("vessel_limit_bar")
+        if isinstance(p_bar, (int, float)) and np.isfinite(p_bar):
+            if stats.get("vessel_mode") == "closed" and limit:
+                self.pressure_label.setText(
+                    f"{float(p_bar):.2f} / {float(limit):.2f} bar")
+                warn = float(p_bar) >= 0.8 * float(limit)
+            else:
+                self.pressure_label.setText(f"{float(p_bar):.2f} bar（开口）")
+                warn = False
+            if warn != self._pressure_warn:
+                self._pressure_warn = warn
+                self.pressure_label.setStyleSheet(
+                    "color: #ff5252; font-weight: bold;" if warn else "")
+
+        heat_w = stats.get("combustion_heat_w")
+        if isinstance(heat_w, (int, float)) and np.isfinite(heat_w):
+            self.combustion_heat_label.setText(f"{float(heat_w):.1f} W")
+
+        rates = stats.get("combustion_fuel_rates")
+        if isinstance(rates, dict):
+            valid_rates = [
+                (str(name), float(rate))
+                for name, rate in rates.items()
+                if isinstance(rate, (int, float)) and np.isfinite(float(rate))
+                and float(rate) > 0.0
+            ]
+            if valid_rates:
+                valid_rates.sort(key=lambda item: item[1], reverse=True)
+                self.combustion_fuel_label.setText(" · ".join(
+                    f"{name} {rate:.3g} mol/s"
+                    for name, rate in valid_rates[:4]))
+            else:
+                self.combustion_fuel_label.setText("无")
+        else:
+            self.combustion_fuel_label.setText("无")
+
+        self._update_fire_status(stats)
+
+        # 相变累计读数：分解 / H2O2 催化 / 析气 / 挥发 / 升华。
+        phase_labels = (
+            ("decomposition_mol", "分解"),
+            ("h2o2_decomposed_mol", "H₂O₂"),
+            ("exsolved_gas_mol", "析气"),
+            ("volatilized_mol", "挥发"),
+            ("sublimed_mol", "升华"),
+        )
+        changed = False
+        for key, _label in phase_labels:
+            value = stats.get(key)
+            if (isinstance(value, (int, float))
+                    and np.isfinite(float(value)) and float(value) > 0.0):
+                self._phase_totals[key] += float(value)
+                changed = True
+        if changed or not any(self._phase_totals.values()):
+            parts = [
+                f"{label} {self._phase_totals[key]:.3g} mol"
+                for key, label in phase_labels
+                if self._phase_totals[key] > 0.0
+            ]
+            self.phase_transition_label.setText(
+                " · ".join(parts) if parts else "无")
+
+        # 现象行：只报本帧发生过的（升华和显色会帧帧成立，化合只在反应那一帧）。
+        # 文案来自化学层，这里不改写、不补色。
+        seen_texts: List[str] = []
+        for _key, text in (stats.get("observations") or ()):
+            text = str(text)
+            if text and text not in seen_texts:
+                seen_texts.append(text)
+        self.observation_label.setText(" · ".join(seen_texts) if seen_texts else "无")
+
+        if stats.get("experiment_failed"):
+            vessel_text = "已碎裂"
+            burst = True
+        elif stats.get("vessel_mode") == "closed" and limit:
+            vessel_text = f"密封 ≤{float(limit):g} bar"
+            burst = False
+        else:
+            vessel_text = "开口"
+            burst = False
+        self.vessel_state_label.setText(vessel_text)
+        if burst != self._vessel_burst_shown:
+            self._vessel_burst_shown = burst
+            self.vessel_state_label.setStyleSheet(
+                "color: #ff5252; font-weight: bold;" if burst else "")
+
+    @Slot(str)
+    def on_experiment_failed(self, reason: str):
+        """容器碎裂/爆燃：停表并明确提示实验失败。"""
+        logger.error("实验失败: %s", reason)
+        self.stop_simulation()
+        self.status_bar.showMessage(f"实验失败：{reason}")
+        QMessageBox.critical(self, "实验失败", f"实验失败：\n{reason}")
     
     @Slot(np.ndarray)
     def on_concentration_update(self, concentration_data: np.ndarray):
         """处理浓度数据更新"""
         self.concentration_viz.update_concentration_data(concentration_data)
     
-    @Slot(np.ndarray, np.ndarray)
-    def on_static_solids_updated(self, positions: np.ndarray, radii: np.ndarray):
+    @Slot(np.ndarray, np.ndarray, np.ndarray, np.ndarray)
+    def on_static_solids_updated(self, positions: np.ndarray, radii: np.ndarray,
+                                 flame_rgb: np.ndarray,
+                                 burning: np.ndarray):
         if getattr(self, 'opengl_renderer', None) is not None:
-            self.opengl_renderer.update_static_solids(positions, radii)
+            self.opengl_renderer.update_static_solids(
+                positions, radii, flame_rgb, burning)
             if getattr(self, 'opengl_widget', None) is not None:
                 self.opengl_widget.update()
 
@@ -4388,6 +5311,14 @@ class CoupledSimulationMainWindow(QMainWindow):
 def main():
     """主函数"""
     print("启动化学-物理耦合仿真GUI应用...")
+
+    # 物质库回填必须排在化学系统建立之前：YAML 里的相名与气体组分决定
+    # SELECTED_OUTPUT 列和 EQ 块，回填晚了这套构建就还是旧值。
+    if substance_library is None:
+        print("[物质库] 回填器不可用（多半是没装 PyYAML），沿用代码内置数值")
+    else:
+        applied, message = substance_library.apply_at_startup()
+        print(f"[物质库] {'已回填' if applied else '未回填'}：{message}")
     
     # 设置OpenGL格式
     from PySide6.QtGui import QSurfaceFormat

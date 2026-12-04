@@ -13,6 +13,14 @@ from .sph_base import SPHBase
 # 只截断病态解，不影响正常物理；CFL 的 2.4x 余量也仍然成立。
 MAX_FLUID_SPEED = 6.0
 
+# Boussinesq 浮力：热流体密度降低 → 逆重力方向加速。
+# 水在 25°C 的体积膨胀系数 β≈2.1e-4 /K；ΔT 夹在 ±30 K，
+# 避免沸腾区（ΔT=75 K）把整杯水吹飞（30 K 时浮力≈0.6% g）。
+# 符号：a_b = -β·ΔT·g，g 向下、热流体 ΔT>0 时获得向上加速度。
+BOUSSINESQ_BETA_PER_K = 2.1e-4
+BOUSSINESQ_REFERENCE_C = 25.0
+BOUSSINESQ_MAX_DELTA_C = 30.0
+
 
 class DFSPHSolver(SPHBase):
     def __init__(self, particle_system):
@@ -130,11 +138,16 @@ class DFSPHSolver(SPHBase):
                 continue
             ############## Body force ###############
             # Add body force
-            d_v = ti.Vector(self.g)
-            self.ps.acceleration[p_i] = d_v
+            g_vec = ti.Vector(self.g)
+            d_v = g_vec
             if self.ps.material[p_i] == self.ps.material_fluid:
+                delta_t = ti.max(
+                    -BOUSSINESQ_MAX_DELTA_C,
+                    ti.min(BOUSSINESQ_MAX_DELTA_C,
+                           self.ps.temperature[p_i] - BOUSSINESQ_REFERENCE_C))
+                d_v -= g_vec * (BOUSSINESQ_BETA_PER_K * delta_t)
                 self.ps.for_all_neighbors(p_i, self.compute_non_pressure_forces_task, d_v)
-                self.ps.acceleration[p_i] = d_v
+            self.ps.acceleration[p_i] = d_v
     
 
     @ti.kernel

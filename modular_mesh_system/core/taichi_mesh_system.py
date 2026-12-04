@@ -30,7 +30,7 @@ TaichiLLVMContext::add_struct_module，那里断言当前线程就是 ti.init �
 """
 import time
 import threading
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 import numpy as np
 import taichi as ti
@@ -66,6 +66,18 @@ def _write_static_rows(x: ti.template(),
     """
     for k in range(rows.shape[0]):
         x[rows[k]] = ti.Vector([pos[k, 0], pos[k, 1], pos[k, 2]])
+
+
+@ti.kernel
+def _write_temperature_by_pid(temperature: ti.template(),
+                              pids: ti.types.ndarray(dtype=ti.i32, ndim=1),
+                              values: ti.types.ndarray(dtype=ti.f32, ndim=1)):
+    """按稳定 particleId 写粒子温度（°C）。
+
+    行号每帧被 counting_sort 打乱，pid 不变；耦合层按 pid 下发温度。
+    """
+    for k in range(pids.shape[0]):
+        temperature[pids[k]] = values[k]
 
 
 # Taichi 运行期只能初始化一次（同一进程内换 arch 需要重启）。
@@ -361,6 +373,11 @@ class TaichiMeshSystem:
         _warm_row = np.array([int(self.ps.particle_max_num) - 1], dtype=np.int32)
         _write_static_rows(self.ps.x, _warm_row,
                            np.zeros((1, 3), dtype=np.float32))
+        # 同理预热"按 pid 写温度"内核：否则首个化学帧会在 worker 线程里
+        # 首次编译，踩同一个 add_struct_module 线程断言。
+        _write_temperature_by_pid(
+            self.ps.temperature, _warm_row,
+            np.array([25.0], dtype=np.float32))
 
         self.sync_particle_data()
 
@@ -423,7 +440,9 @@ class TaichiMeshSystem:
         return new_ids
 
     def add_static_particles(self, positions: np.ndarray,
-                             color=(150, 150, 150)) -> List[int]:
+                             color=(150, 150, 150),
+                             boundary_radius: Optional[float] = None
+                             ) -> List[int]:
         """投放一批静止固体粒子（material_solid + is_dynamic=0）。
 
         物理语义：DFSPH 把 material_solid 且 !is_dynamic 的粒子当 Akinci2012
@@ -432,6 +451,12 @@ class TaichiMeshSystem:
 
         与容器墙的区别只靠 pid 掩码，不走材质码 —— 改材质码会让 DFSPH 把
         它们当成流体参与压力求解，那是错的。
+
+        boundary_radius（模拟单位）给定时，按 (r / PARTICLE_RADIUS)³ 缩放
+        这批边界粒子的 m_V：Akinci 边界体积正比于颗粒体积，所以 0.05 mm
+        晶粒对水的排开作用会比 1 mm 晶粒弱得多（不再是"每颗都是 1 mm 石头"）。
+        缩放上限 8 倍体积（半径 2×），再大 SPH 分辨率也表达不了，且会让
+        边界密度虚高。
         """
         if positions is None or len(positions) == 0:
             raise RuntimeError("add_static_particles: 没有任何位置可添加")
@@ -471,13 +496,28 @@ class TaichiMeshSystem:
             self.STATIC_OBJECT_ID, n_new, pos_local, zeros_v, density, pressure,
             material, is_dynamic, color_arr)
 
+        if boundary_radius is not None:
+            radius = float(boundary_radius)
+            reference = float(CONFIG.PARTICLE_RADIUS)
+            if not np.isfinite(radius) or radius <= 0.0:
+                raise ValueError(f"静止固体边界半径非法: {boundary_radius!r}")
+            scale = (radius / max(reference, 1.0e-12)) ** 3
+            scale = min(max(scale, 1.0e-12), 8.0)
+            if abs(scale - 1.0) > 1.0e-9:
+                # m_V 是 Taichi 标量字段，不支持 NumPy 切片赋值；这里逐粒子写。
+                # 单批静止固体最多 128 个，主机侧写开销可忽略。
+                value = float(self.ps.m_V0) * scale
+                for k in range(first, first + n_new):
+                    self.ps.m_V[k] = value
+
         new_ids = list(range(first, first + n_new))
-        start = self.static_particle_count
-        self.static_particle_positions[start:start + n_new] = pos_world
-        self.static_particle_ids[start:start + n_new] = new_ids
-        self.static_particle_count += n_new
         self._static_pid_mask[first:first + n_new] = True
         self._static_count += n_new
+        # 必须立刻刷新导出表：跨多个批次连续投放时，worker 会在同一帧里
+        # 对刚加入的 pid 调用 move_static_particles（落沙），而 step_simulation
+        # 在"没有流体"时提前返回、不会 sync。旧版不 sync → pid 不在
+        # _static_row_by_pid → 报"身份表可能已被破坏"。
+        self.sync_particle_data()
         return new_ids
 
     def move_static_particles(self, pid_to_world: dict) -> int:
@@ -489,8 +529,8 @@ class TaichiMeshSystem:
         约束与安全点：
           - pid→行号映射来自**本帧** sync 建立的 _static_row_by_pid；调用方
             必须在 coupled_sim.step()（内含 sync）之后、下一帧 sort 之前调用。
-          - 静止固体的 m_V 恒为 m_V0（运行时投放，不参与 compute_static/
-            moving_boundary_volume 的预算），移动它们不会让边界体积失效。
+          - 静止固体的 m_V 在投放时确定（默认 m_V0；给了 boundary_radius
+            时按体积缩放），之后只改位置不改 m_V，移动它们不会让边界体积失效。
           - 只改 x，不动 x_0 / v：静态刚体不参与积分与 solve_rigid_body，
             这些字段对它们无意义。
         """
@@ -514,6 +554,52 @@ class TaichiMeshSystem:
         local = world - CONFIG.BOUNDARY_MIN.astype(np.float32)
         _write_static_rows(self.ps.x, rows, local)
         return n
+
+    def set_particle_temperatures_by_pid(
+        self, pids: np.ndarray, temps_c: np.ndarray
+    ) -> None:
+        """按稳定 particleId 写入粒子温度，供 DFSPH 的 Boussinesq 浮力使用。
+
+        调用时机：每帧 sync_particle_data 之后、下一帧 step_simulation 之前。
+        温度场是化学单元级的，耦合层负责把单元温度映射到粒子（含边界兜底），
+        这里只负责按 pid 落到 Taichi 字段——行号会被 counting_sort 打乱，
+        绝不能按行号写。
+        """
+        pids = np.asarray(pids, dtype=np.int32)
+        temps = np.asarray(temps_c, dtype=np.float32)
+        if pids.shape != temps.shape:
+            raise ValueError(
+                f"pids 与 temps 形状不一致: {pids.shape} vs {temps.shape}")
+        if pids.size == 0:
+            return
+        n_total = int(self.ps.particle_num[None])
+        if int(pids.min()) < 0 or int(pids.max()) >= n_total:
+            raise RuntimeError(
+                f"粒子温度写入越界: pid∈[{int(pids.min())}, {int(pids.max())}]，"
+                f"引擎粒子总数 {n_total}")
+        self._bind_ctx()
+        _write_temperature_by_pid(self.ps.temperature, pids, temps)
+
+    def set_fluid_types_by_pid(
+        self, pids: np.ndarray, fluid_types: np.ndarray
+    ) -> None:
+        """按稳定 particleId 修改流体类型（如燃料烧尽后转回水）。
+
+        只改身份表 `_fluid_type_by_id`；`particle_types` 主机镜像会在下一次
+        sync_particle_data() 里按 id 自动刷新，渲染/统计口径保持一致。
+        """
+        pids = np.asarray(pids, dtype=np.int64)
+        types = np.asarray(fluid_types, dtype=np.int32)
+        if pids.shape != types.shape:
+            raise ValueError(
+                f"pids 与 fluid_types 形状不一致: {pids.shape} vs {types.shape}")
+        if pids.size == 0:
+            return
+        if pids.min() < 0 or pids.max() >= self._fluid_type_by_id.size:
+            raise RuntimeError(
+                f"流体类型写入越界: pid∈[{int(pids.min())}, {int(pids.max())}]，"
+                f"身份表容量 {self._fluid_type_by_id.size}")
+        self._fluid_type_by_id[pids] = types
 
     # ------------------------------------------------------------------
     # 物理步

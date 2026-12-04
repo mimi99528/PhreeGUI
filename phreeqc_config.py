@@ -130,6 +130,10 @@ SELECTED_OUTPUT_SPECIES: Tuple[str, ...] = (
     "CO2", "HCO3-", "CO3-2", "Fe+2", "Fe+3", "O2",
     # 合并库新增物种（碘/银/高锰酸根/有机拟元素）
     "MnO4-", "I-", "I2", "Ag+", "Acetate-", "HAcetate", "Ethanol",
+    "Peroxide", "Sucrose", "Starch",
+    # 溶解气体挥发要读的未电离形态：NH3(aq)（碱性挥发）、SO2(aq)（S(IV) 挥发）。
+    # 不登记进 SELECTED_OUTPUT 就没有对应 m_ 列，挥发循环会静默跳过。
+    "NH3", "SO2",
 )
 
 
@@ -489,7 +493,7 @@ DATABASE_COMPONENT_NAMES = frozenset({
     'Cd', 'Pb', 'Cu',
     # 合并库新增（phreeqc_merged.dat）：碘、银、Mn(+6/+7) 之外的有机拟元素
     'I', 'Ag', 'Acetate', 'Citrate', 'Formate', 'Tartarate',
-    'Ethanol', 'Peroxide',
+    'Ethanol', 'Peroxide', 'Sucrose', 'Starch',
 })
 
 
@@ -788,6 +792,14 @@ def setup_default_chemical_system(rm: PhreeqcRM) -> bool:
             -saturation_indices %(si_names)s
             -equilibrium_phases %(eq_names)s
             -gas %(gas_names)s
+            -user_punch true
+        END
+
+        USER_PUNCH 1
+            -headings aH2O
+            -start
+            10 PUNCH ACT("H2O")
+            -end
         END
         """ % {
             'custom_phases': custom_phases,
