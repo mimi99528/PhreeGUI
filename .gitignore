@@ -80,3 +80,7 @@ _so_*
 _sp*.txt
 _sp_*.in
 selected_output_*.sel
+_scratch_*.in
+_scratch_*.out
+_scratch_*_sel.txt
+_scratch_*.txt
