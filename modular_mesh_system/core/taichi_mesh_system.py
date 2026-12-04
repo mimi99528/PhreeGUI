@@ -520,6 +520,46 @@ class TaichiMeshSystem:
         self.sync_particle_data()
         return new_ids
 
+    def clear_all(self) -> int:
+        """清掉全部用户粒子（流体 + 静止固体），返回被清掉的粒子数。
+
+        容器墙原样保留：用户粒子全部排在墙粒子行之后（add_particles 从
+        `particle_num` 尾部追加，墙是初始化时生成的第 0 段），所以把
+        `particle_num` 切回 `_n_boundary` 就是一刀清空，不会碰到墙。
+
+        【为什么不能只把 fluid_particle_num 置 0】
+        `sync_particle_data` 是按 `material == material_fluid` 过滤导出的
+        （见本类 sync 的"渲染契约"注释），流体行还留在数组里就仍会被导出、
+        仍会被渲染，界面上会看到"计数是 0 但水里还有东西"。
+
+        pid 掩码必须一起清：清空后这些行号会被下一批 add_particles 复用，
+        残留的掩码会把新流体粒子画成静止固体、并让它逃过流体压力求解。
+        """
+        self._bind_ctx()
+        removed = int(self.ps.fluid_particle_num) + int(self._static_count)
+
+        self.ps.particle_num[None] = self._n_boundary
+        self.ps.fluid_particle_num = 0
+        self._static_count = 0
+        self._static_pid_mask[:] = False
+        self._fluid_type_by_id[:] = 0
+        self._static_row_by_pid = {}
+
+        self.current_frame = 0
+        self.last_mesh_update = -CONFIG.MC_MESH_UPDATE_INTERVAL
+        self._dev_n = -1
+        # 清掉的粒子可能正带着一高速率；不重置镜像的话，下一批粒子会沿用
+        # 旧的 max|v| 去算 CFL，把可用步长压到没必要的量级。
+        self._v_max = 0.0
+        self._cfl_age = 8
+
+        self.sync_particle_data()
+        if self.current_particle_num != 0 or self.static_particle_count != 0:
+            raise RuntimeError(
+                f"清空后仍有粒子：流体 {self.current_particle_num} 个、"
+                f"静止固体 {self.static_particle_count} 个（决策 D4：不静默放过）。")
+        return removed
+
     def move_static_particles(self, pid_to_world: dict) -> int:
         """把一批静止固体（按稳定 id）移动到新的世界坐标，返回移动个数。
 

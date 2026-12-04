@@ -147,7 +147,7 @@
 
 | 后端 | 重置动作 |
 |---|---|
-| Taichi | `ps.particle_num[None]=_n_boundary`（墙粒子 `[0,_n_boundary)` 原样保留）；`ps.fluid_particle_num=0`；`_static_count=0`；`static_particle_count=0`；`_static_pid_mask[:]=False`；`_static_row_by_pid.clear()`；`current_frame=0`；`last_mesh_update=-MC_MESH_UPDATE_INTERVAL`；`_dev_n=-1`；`_fluid_type_by_id` 清空；`sync_particle_data()` 后 `current_particle_num==0` |
+| Taichi | `ps.particle_num[None]=_n_boundary`（墙粒子 `[0,_n_boundary)` 原样保留）；`ps.fluid_particle_num=0`；`_static_count=0`；`static_particle_count=0`；`_static_pid_mask[:]=False`；`_static_row_by_pid.clear()`；`_fluid_type_by_id[:]=0`；`current_frame=0`；`last_mesh_update=-MC_MESH_UPDATE_INTERVAL`；`_dev_n=-1`；`_v_max=0`/`_cfl_age=8`（否则清掉的高速粒子留下的 max|v| 会继续压低 CFL 步长）；`sync_particle_data()` 后断言 `current_particle_num==0 && static_particle_count==0`。实测（`test_clear_all.py`，真 CUDA 后端）：清空返回 13、`particle_num` 退回 `_n_boundary`（墙一根不少）、重新投放的 id 从 `_n_boundary` 重新开始 |
 | CPU | `fm.setNumActiveParticles0(0)` → `fm.reset()`（把邻域点集 resize 到 0）→ `performNeighborhoodSearch()` → `sync_particle_data()`；`_skip_physics_count=0`；`current_frame=0`；`last_mesh_update` 复位 |
 
 > 注意：Taichi 的用户粒子全部在墙粒子行之后，所以"切到 `_n_boundary`"是一刀清空，不会碰容器墙。**绝不能只把 `fluid_particle_num` 置 0**——`sync_particle_data` 是按 `material_fluid` 过滤导出的（`taichi:766`），流体行还在数组里就仍会被导出、仍会被渲染。

@@ -945,6 +945,24 @@ class OpenGLRenderer:
             print(f"✗ 粒子数据更新失败: {e}")
             return
 
+    def reset_particles(self) -> None:
+        """清空全部粒子渲染状态（"重置场景"用，见 §3.2-D）。
+
+        particle_count 与 colored_particle_count 必须一起归零：颜色 VBO 里
+        上一批粒子的颜色还在，只清前者的话 GUI 那句 `n > colored` 门槛
+        （coupled_chemistry_physics_gui.py:5176）在新批次上不成立，不会补
+        「无数据」色；而着色渲染门看的是 `colored >= particle_count`，于是
+        重置后投放的第一批粒子会被画成上一批前几名的颜色。
+        """
+        self.particle_count = 0
+        self.colored_particle_count = 0
+        self.solid_positions = np.zeros((0, 3), dtype=np.float32)
+        self.solid_radii = np.zeros(0, dtype=np.float32)
+        self.solid_flame_rgb = np.zeros((0, 3), dtype=np.float32)
+        self.solid_burning = np.zeros(0, dtype=bool)
+        self.gas_positions = np.zeros((0, 3), dtype=np.float32)
+        self.gas_radii = np.zeros(0, dtype=np.float32)
+
     def _resize_particle_buffers(self, byte_len: int, n: int):
         """调整粒子缓冲区大小"""
         # 释放旧资源

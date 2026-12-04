@@ -896,6 +896,42 @@ class MeshSystem:
             "请设置 PHREEGUI_PHYSICS_BACKEND=taichi 后重启程序。"
             "（禁止把固体伪装成流体粒子。）")
 
+    def clear_all(self) -> int:
+        """清掉全部流体粒子，返回被清掉的粒子数。
+
+        CPU 后端没有静止固体（见 add_static_particles），所以这里只有流体。
+        容器是场景边界面，不是粒子，清空粒子不影响容器。
+
+        必须走 `setNumActiveParticles0(0)` → `reset()`：邻域搜索的点集是在
+        reset() 里 `resize_point_set(..., 0)` 缩掉的，只改活跃计数会让邻域
+        搜索继续看到老粒子（和 add_particles 必须调 reset() 是同一个道理）。
+        """
+        fm = self.pysplish_fluid_model
+        if fm is None:
+            raise RuntimeError(
+                "MeshSystem 没有可用的 FluidModel，无法清空粒子"
+                "（决策 D4：不静默当成已经空了）")
+
+        removed = int(fm.numActiveParticles())
+        try:
+            fm.setNumActiveParticles0(0)
+            fm.reset()
+            self.pysplish_simulation.performNeighborhoodSearch()
+        except Exception as e:
+            raise RuntimeError(f"清空 PySPlisHSPlasH 粒子失败: {e!r}") from e
+
+        # add_particles 设的稳定期别留下：否则重置后第一个物理步会被跳过
+        self._skip_physics_count = 0
+        self.current_frame = 0
+        self.last_mesh_update = -CONFIG.MC_MESH_UPDATE_INTERVAL
+
+        self.sync_particle_data()
+        if self.current_particle_num != 0:
+            raise RuntimeError(
+                f"清空后引擎仍报告 {self.current_particle_num} 个粒子，"
+                "重置没有生效（决策 D4：不静默放过）。")
+        return removed
+
     def get_particle_colors_by_type(self) -> np.ndarray:
         """根据粒子类型获取颜色
         
