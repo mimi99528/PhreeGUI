@@ -58,6 +58,8 @@ pytestmark = [
 
 CHEM_READY_S = 180.0
 RUN_TO_FRAME_S = 120.0
+# ack 之后继续排空事件队列的时间：渲染定时器是 16 ms 一拍，300 ms 足够它走上十几拍
+SETTLE_S = 0.3
 CHILD_TIMEOUT_S = 900.0
 # 本用例故意拧歪、且必须被"恢复默认"覆盖的控件。清单漏一项就会让下面两个
 # 基线比对用例假绿（因为"根本没被要求恢复"），所以它自己也要有一条用例钉住。
@@ -177,6 +179,28 @@ def run_flow():
             % (worker.heater_power_w, worker.vessel_mode, worker.speed_factor,
                worker.chem_step_ratio))
 
+    # ---- 记下发射次序与载荷，只作诊断 --------------------------------------
+    # 判"ack 有没有抢在清空帧之前落地"靠的是下面两组现场读数：收到 ack 那一刻
+    # （`after`）与再排空 300 ms 之后（`settled`）界面是不是空的。这串 lambda 探针
+    # 在**发射**时刻被调用（非 QObject 槽一律 Direct），所以它记的是发射次序，
+    # 分不出投递早晚：实测修复前后、以及把连接改回 Direct 的负例里，这串序列
+    # 一模一样。它只能用来看"哪一帧带了几个东西"，顺序判据在下面两条断言里。
+    order = []
+
+    def _spy(name, *args):
+        # 每个通道的第一个参数就是"画出去的东西"：粒子位置、固体位置、气泡位置、
+        # 火焰颜色数组、库存字典。它的长度即"这一帧带着几个东西"。
+        payload = args[0] if args else None
+        order.append((name, len(payload) if payload is not None else 0))
+
+    for sig_name in ("particles_updated", "static_solids_updated",
+                     "gas_bubbles_updated", "particle_flame_updated",
+                     "inventory_updated"):
+        getattr(worker, sig_name).connect(
+            lambda *args, _name=sig_name: _spy(_name, *args))
+    worker.reset_completed.connect(lambda ok, msg: order.append(
+        ("reset_completed", ok)))
+
     # ---- 点重置，只认 ack -------------------------------------------------
     ack = {}
     window.simulation_worker.reset_completed.connect(
@@ -223,6 +247,44 @@ def run_flow():
                           for name in sorted(control_defaults)},
     }
 
+    # ---- ack 之后再排空一遍事件，界面必须"还是空的" -----------------------
+    # 补发的空帧全部排在 ack 前面投递（`reset_completed` 是显式 QueuedConnection，
+    # 见 setup_simulation_thread 的说明），所以收到 ack 的那一刻现场就已经刷成空场，
+    # 之后不该再有哪一帧把粒子画回来。继续排 300 ms（覆盖渲染定时器 16 ms 的十几拍）
+    # 再读一遍：非零就说明有一帧跑到 ack 后面去了——实测过 Direct 连接下界面
+    # 归完零紧接着被旧帧刷回去，正是这条断言抓到的。
+    settle_end = time.monotonic() + SETTLE_S
+    while time.monotonic() < settle_end:
+        app.processEvents()
+        time.sleep(0.005)
+    # 发射次序只打印不判（理由见上面探针处的说明）：真正钉住顺序的是下面
+    # `after`/`settled` 两组现场读数——负例（ack 走 Direct）下它们里的
+    # "界面读数归零"和"再排空后仍是空场"会挂出库存表残留 1 行。
+    ack_at = max(i for i, entry in enumerate(order) if entry[0] == "reset_completed")
+    empty_frames_before_ack = [e for e in order[:ack_at]
+                               if e[0] != "reset_completed" and e[1] == 0]
+    frames_after_ack = [e for e in order[ack_at + 1:]
+                        if e[0] != "reset_completed" and e[1] > 0]
+    print("worker→界面 发射次序（重置段）：%s" % order[ack_at - 8 if ack_at >= 8 else 0:])
+    print("ack 之前发过 %d 发空载荷补发帧；ack 之后发的非空载荷帧 %s"
+          % (len(empty_frames_before_ack), frames_after_ack))
+    settled = {
+        "empty_frames_before_ack": len(empty_frames_before_ack),
+        "frames_after_ack": frames_after_ack,
+        "order_tail": order[-10:],
+        "renderer_count": int(renderer.particle_count),
+        "renderer_colored": int(renderer.colored_particle_count),
+        "particle_label": window.particle_label.text(),
+        "frame_label": window.frame_label.text(),
+        "inventory_rows": int(window.inventory_table.rowCount()),
+        "last_ph_data_none": window.last_ph_data is None,
+        # 设备设置也必须在排空后停在成套的默认值上：成对控件（加热开关+功率）逐只
+        # 回位时，先回的开关会拿同伴的旧值推一发，靠 `_resend_device_settings()`
+        # 整批重发才能保证"最后一发是对的"。
+        "heater_power_w": float(worker.heater_power_w),
+        "heater_enabled": bool(worker.heater_enabled),
+    }
+
     # ---- 重置后再投放、再步进（A4 / A5）----------------------------------
     fresh = {}
     worker.simulation_updated.connect(lambda s: fresh.update(s or {}))
@@ -251,21 +313,28 @@ def run_flow():
     window.close()
     app.processEvents()
     return {"baseline": baseline, "defaults": control_defaults,
-            "ack_msg": ack["msg"], "after": after, "again": again}
+            "ack_msg": ack["msg"], "after": after, "settled": settled,
+            "again": again}
 
 
 def _itemized_verdict(data):
     """把测量字典逐条判一遍并打印，供人直接跑本文件时看。"""
     a, again = data["after"], data["again"]
+    s = data["settled"]
+    base = data["baseline"]
     checks = [
         ("引擎只剩墙粒子", a["mesh_fluid"] == 0 and a["mesh_static"] == 0
          and a["engine_rows"] == a["n_boundary"]),
         ("化学帧数与化学时间归零", a["frame_count"] == 0
          and a["accumulated_chem_dt"] == 0.0),
         ("_particle_solutions 已置 None", a["particle_solutions_none"]),
-        ("渲染器两个计数归零", a["renderer_count"] == 0
-         and a["renderer_colored"] == 0),
-        ("界面读数归零", a["particle_label"] == "0" and a["frame_label"] == "0"
+        ("渲染器两个计数归零 particle_count=%r colored=%r"
+         % (a["renderer_count"], a["renderer_colored"]),
+         a["renderer_count"] == 0 and a["renderer_colored"] == 0),
+        ("界面读数归零 label=%r frame=%r 库存行数=%r last_ph_data=%s"
+         % (a["particle_label"], a["frame_label"], a["inventory_rows"],
+            "None" if a["last_ph_data_none"] else "还在"),
+         a["particle_label"] == "0" and a["frame_label"] == "0"
          and a["inventory_rows"] == 0 and a["last_ph_data_none"]),
         ("相机回默认", _same(a["camera_distance"], CONFIG.CAMERA_DISTANCE)
          and _same(a["camera_angle_x"], CONFIG.CAMERA_ANGLE_X)),
@@ -274,6 +343,16 @@ def _itemized_verdict(data):
          and not a["reset_enabled"] and not a["stop_enabled"]),
         ("液体浓度回到表里缺席", a["worker_liquid"] == {}
          and a["ui_liquid"] == {}),
+        ("再排空 %.0f ms 后仍是空场 渲染=%r/%r label=%r 库存=%r ph=%s 加热=%s/%sW"
+         % (SETTLE_S * 1000, s["renderer_count"], s["renderer_colored"],
+            s["particle_label"], s["inventory_rows"],
+            "None" if s["last_ph_data_none"] else "还在",
+            s["heater_enabled"], s["heater_power_w"]),
+         s["renderer_count"] == 0 and s["renderer_colored"] == 0
+         and s["particle_label"] == "0" and s["frame_label"] == "0"
+         and s["inventory_rows"] == 0 and s["last_ph_data_none"]
+         and _same(s["heater_power_w"], base["heater_power_w"])
+         and s["heater_enabled"] == base["heater_enabled"]),
         ("重置后再投放并步进", again["placed"] and again["frame"] >= 5),
         ("id 从 _n_boundary 重新连续", again["ids_sorted"]
          == list(range(again["n_boundary"],
@@ -386,6 +465,62 @@ class TestA3ResetWipesTheScene:
         # 回填一个数字不等于恢复默认
         assert data["after"]["worker_liquid"] == {}
         assert data["after"]["ui_liquid"] == {}
+
+
+class TestAckArrivesAfterTheScreenIsCleared:
+    """ack 只能在"界面已经被清空帧刷成空场"之后才作数。
+
+    `reset_completed` 与界面之间的连接类型决定了这件事。实测这台机器上 worker 的槽
+    是在主线程的事件循环里跑的（对象归属是仿真线程，执行线程却是主线程），默认的
+    AutoConnection 因此判成"同线程"走 Direct：ack 在 `reset_all()` 里面就地触发，
+    排在前面的清空帧还没投递，界面归完零紧接着就被在途帧画回去。把连接改回
+    `Qt.DirectConnection` 跑本用例（负例）就是这么挂的：收到 ack 时库存表还剩 1 行、
+    再排空 300 ms 后那一行仍在。现在改成显式 QueuedConnection，由本组用例钉住。
+
+    注意：发射次序（上面那串 `order` 探针）在修复前后一模一样，分不出好坏，
+    所以判据只能是"ack 到手时和排空后，界面上到底有没有东西"。
+    """
+
+    def test_screen_is_empty_the_moment_the_ack_lands(self, data):
+        a = data["after"]
+        stale = {}
+        if a["renderer_count"] or a["renderer_colored"]:
+            stale["renderer"] = (a["renderer_count"], a["renderer_colored"])
+        if a["particle_label"] != "0" or a["frame_label"] != "0":
+            stale["labels"] = (a["particle_label"], a["frame_label"])
+        if a["inventory_rows"]:
+            stale["inventory_rows"] = a["inventory_rows"]
+        if not a["last_ph_data_none"]:
+            stale["last_ph_data"] = "还在"
+        assert stale == {}, (
+            "收到 ack 的那一刻界面上还留着 %s：清空帧是在 ack 之后才投递的，"
+            "用户看到的是「重置完屏幕上还留着上一批粒子」。"
+            "ack 与界面之间必须显式用 QueuedConnection，让清空帧一定排在它前面"
+            % (stale,))
+
+    def test_scene_stays_empty_after_the_queue_drains(self, data):
+        s = data["settled"]
+        stale = {k: v for k, v in s.items()
+                 if k in ("renderer_count", "renderer_colored", "particle_label",
+                          "frame_label", "inventory_rows") and v not in (0, "0")}
+        if not s["last_ph_data_none"]:
+            stale["last_ph_data"] = "还在"
+        assert stale == {}, (
+            "ack 之后再排空 %.0f ms，这些又被在途帧填回去了（说明 ack 抢在清空帧之前）：%s；"
+            "发射次序尾部 %s"
+            % (SETTLE_S * 1000, stale, s["order_tail"]))
+
+    def test_device_settings_settle_on_the_coherent_default(self, data):
+        # 成对控件（加热开关 + 功率）逐只回位时，先回的开关会拿同伴的旧值推一发；
+        # `_resend_device_settings()` 的整批重发保证队列里最后一发是成套的默认值
+        s, base = data["settled"], data["baseline"]
+        assert _same(s["heater_power_w"], base["heater_power_w"]), (
+            "排空后 worker 的加热功率停在 %s W，开机默认是 %s W："
+            "恢复默认时开关先回位、把还没回位的功率旧值又推了一遍"
+            % (s["heater_power_w"], base["heater_power_w"]))
+        assert s["heater_enabled"] == base["heater_enabled"], (
+            "排空后加热开关停在 %s，默认 %s"
+            % (s["heater_enabled"], base["heater_enabled"]))
 
 
 class TestDeviceSettingsFollowStartupBaseline:

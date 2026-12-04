@@ -196,6 +196,13 @@ reset_simulation()
 
 **看门狗**：GUI 侧起一个 8 s 单次定时器；超时则提示"重置超时（worker 正忙），请重试"，恢复按钮状态但不假装成功。`reset_completed` 到达后取消。
 
+实测修正（2026-12-03，实现后才发现，设计时这条坑写浅了）：**上面第 1 条的 FIFO 保证只在"两条信号都用 queued"时成立**，而 `reset_completed` 若沿用默认连接类型，在这台机器上根本不是 queued。
+
+- 实测这台机器的线程事实：`simulation_worker` 的 `QObject` 归属确实是 `simulation_thread`（`worker.thread() is thread`、`thread.isRunning()` 为真），**但它的槽是在主线程的事件循环里执行的**——槽里读 `QThread.currentThread()` 得到的是主线程、`threading.current_thread().name` 是 `MainThread`；对照探针（把 worker 移到真线程后再发同一发）读出来是 `Dummy-1`。既然发射方（GUI）和执行方（worker 槽）都在主线程，`AutoConnection` 就判成"同线程"走 **Direct**。
+- 后果：`reset_completed` 在 `reset_all()` 内部就地执行，此刻补发的空帧还躺在队列里没投递 → 界面先归零、紧接着被在途的旧帧刷回去。设计里那句"旧信号一定排在 `reset_completed` 之前"因此不成立——它排在前面的是**发射**，投递顺序被连接类型改写了。
+- 修法只有一处：`setup_simulation_thread` 里把 `reset_completed` 显式连成 `Qt.QueuedConnection`（代码注释已写）。**任何"worker→GUI 的完成/结果信号"都必须显式写连接类型**，不能靠默认推断。
+- 反过来说，"按发射次序断言"抓不到这个 bug：`test_reset_acceptance.py` 里那串 lambda 探针一律 Direct、记的就是发射次序，修复前后（乃至把连接改回 `DirectConnection` 的负例）序列一模一样。有牙的判据是现场读数——收到 ack 那一刻与再排空 300 ms 之后，界面是不是空的。实测负例（Direct）确定性挂两条：`界面读数归零 … 库存行数=1`、`再排空 300 ms 后仍是空场 … 库存=1`；改回 Queued 后全过。
+
 ### 3.4 PhreeqcRM 的复位（复用实例，只清状态）
 
 在 `CoupledSimulation.reset_state()` 内、物理清空之后执行：
@@ -276,6 +283,8 @@ def truncate_particles(self, n_active: int) -> None: ...   # 为撤销准备（�
 - `on_simulation_initialized(True)` 只在 `NOT_READY` 时切 `EMPTY`，不会覆盖已经在跑/已重置的状态。
 - 重置失败或超时的 ack 落 `STOPPED`（现场还在、"重置"仍可再点一次重试），成功才落 `EMPTY`。
 - 运行中确认判据改用 `ui_state in (RUNNING, PAUSED)`，不再间接读 `stop_btn.isEnabled()`。
+- 裁决 3 的设备恢复落在 `_restore_device_controls()`（逐只控件回默认）之后调 `_resend_device_settings()`：**成对控件**（加热开关 + 功率 + 区域、点火开关 + 阈值）逐只回位时，先回位的那一只会拿同伴还没回位的旧值立刻推一发——实测队列里出现过 `1234 W` 这种"半新半旧"的组合，worker 短暂停在错误功率上。整批按成套默认重发一遍，保证"队列里最后一发是对的"。同一函数也被开机补发路径复用（`setup_simulation_thread`），所以"默认值该怎么下发"只有一份真源。
+- 开机补发之后再抓 `capture_default_settings` 快照（连接与发射都排在补发之后），实测基线是补发后的成套值（`physics_substeps=4`、`heater_power_w=300.0`、`vessel_mode='open'`、`chem_step_ratio=3`），不会把"补发前的裸默认"当成重置目标。
 - 回归：`test_gui_worker_settings.py::test_button_states_derive_from_ui_state_only`（六个状态 × 四个按钮的派生表）、`test_failed_init_does_not_light_up_start`。
 
 ### 3.7 验收（A3/A4/A5，修正评审的 A4）
@@ -291,6 +300,7 @@ def truncate_particles(self, n_active: int) -> None: ...   # 为撤销准备（�
 - `test_gui_worker_settings.py`（headless、stub mesh/rm，秒级）：worker 清场顺序与 ack、`coupled_sim` 缺席时仍可重置、后端失败 ack 带 False 且不推空帧、默认基线跟随界面补发；界面侧"旧帧先于 ack 也不把数字刷回去"、失败 ack 保留现场、看门狗超时不装成功、worker 未就绪时拒绝请求。
 - `test_clear_all.py`（真 CUDA / 真 SPlisHSPlasH，`@slow`）：清空后行数退回 `_n_boundary`、墙粒子位置逐位不变、**先跑两步物理再清空**的回归、重投放 id 从 `_n_boundary` 重新开始、CPU 侧以引擎自己的 `numActiveParticles()` 为准。
 - `test_reset_acceptance.py`（完整主窗口 + 真 CUDA + 真 PhreeqcRM，`@slow`，实测 7.4 s）：A3（引擎/化学/渲染/库存/相机/按钮全清）、A4（重置后再投放再步进，id 从 14976 重新连续）、A5（标签 == 引擎 == `stats`），外加"每一项 worker 镜像与每一个控件都回到开机快照"和"本用例拧过的控件必须都在恢复清单里"（防清单漏项造成假绿）。**整段 GUI 流程跑在子进程里**：`phreeqc_config._register_rm` 守卫"本进程只允许一条化学初始化路径"，而顶层 QWidget 会把 窗口 → worker → coupled_sim → rm 整条链一直留活，同进程跑会让后续 `test_water_activity.py`/`test_reset_state.py` 的自建 rm 被拒（实测 4 failed + 1 error）。子进程 dump 测量 JSON、父进程逐条断言，既守住 rm 台账又保住逐条用例名。
+- 同文件新增 `TestAckArrivesAfterTheScreenIsCleared`（钉住 §3.3 实测修正）：`test_screen_is_empty_the_moment_the_ack_lands`（收到 ack 那一刻渲染计数/标签/库存行必须已是空）、`test_scene_stays_empty_after_the_queue_drains`（ack 后再排空 300 ms 仍是空场）、`test_device_settings_settle_on_the_coherent_default`（排空后 worker 的加热功率与开关停在成套默认，抓成对控件的半旧组合）。三条判据全部读**现场**而非信号发射次序，理由见 §3.3 最后一条。负例实测：把 `reset_completed` 改回 `Qt.DirectConnection` 后确定性 2 条 FAIL（库存残留 1 行），改回 Queued 后 `ALL PASS`；`pytest test_reset_acceptance.py test_reset_state.py test_clear_all.py test_gui_worker_settings.py` = 68 passed，全量 = 398 passed，`scripts/verify.py` = ALL PASS。
 
 仍未覆盖：`test_reset_returns_to_initial_background`（重置后把 `_initial_equilibrium_conc` 与启动值逐项对照，pH≈6.997 量级）——需要真 PhreeqcRM 的化学读数比对，目前只有探针级证据。
 

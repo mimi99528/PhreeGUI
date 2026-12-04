@@ -4718,6 +4718,48 @@ class CoupledSimulationMainWindow(QMainWindow):
             logger.error(traceback.format_exc())
             raise
     
+    def _resend_device_settings(self) -> None:
+        """把界面当前的设备/演示设置整批排队发给 worker（"界面才是真源"这条的落地）。
+
+        这批有两个调用点，正因为它们是同一件事才必须共用一份代码：
+
+        * 开机：控件在 `init_ui` 里就带着默认值建好了，worker 却是在那之后才存在，
+          所以要在建完线程后整批补发一遍（浓度、子步数这些标签页甚至在 worker 之前
+          就被用户回调过）。
+        * 重置：控件已经逐只恢复到默认，但**成对的控件**（加热开关 + 功率、容器
+          开关 + 预设、燃烧开关 + 点火温度、火焰开关 + 三个蔓延参数）是逐只恢复的，
+          先恢复开关时它的同伴还是上一轮的旧值，于是开关的槽会把那个旧值推一遍。
+          正常情况下随后恢复同伴时会再推一次把它盖掉，但这中间存在一个"worker 上
+          是 1234 W、界面已经是 300 W"的窗口（实测被整机验收抓到过）。整批重发把
+          "最后一发一定是成套的正确值"变成硬性顺序，而不是指望控件的恢复顺序。
+        """
+        self.worker_substeps_requested.emit(self._physics_substeps)
+        # 动力学倍率同样补发：化学标签页在 worker 存在之前就已构建。
+        self.worker_kinetics_scale_requested.emit(self._kinetics_time_scale)
+        self.worker_chem_ratio_requested.emit(self._chem_step_ratio)
+        self.worker_chem_dt_requested.emit(self._chem_dt)
+        self.worker_chem_real_time_requested.emit(self._chem_real_time)
+        # 浓度与晶粒半径同理：化学标签页/物质面板在 worker 存在之前就已构建，
+        # 用户可能在 start_simulation_thread 之前就来回调过滑块。
+        for fluid_type, molarity in sorted(self._liquid_molarity.items()):
+            self.worker_liquid_concentration_requested.emit(fluid_type, molarity)
+        self.worker_grain_radius_requested.emit(self._grain_radius_mm)
+        # 加热/容器/燃烧设置在界面构建时就有默认值，这里一并补发。
+        self.worker_heater_requested.emit(
+            self._heater_power_w, self._heater_region_fraction,
+            self._heater_enabled)
+        self.worker_vessel_requested.emit(
+            self._vessel_mode, self._vessel_preset)
+        self.worker_combustion_requested.emit(
+            self._combustion_enabled,
+            math.inf if self._ignition_auto else self._ignition_threshold_c)
+        self.worker_fire_requested.emit(
+            self._fire_enabled, self._fire_spread_mm_s,
+            self._fire_reach_mm, self._fire_spark_mm)
+        # init_ui 阶段 worker 还不存在，场景里选的分布图指标没发出去；这里补发。
+        if self.current_scenario is not None:
+            self.worker_field_kind_requested.emit(self.current_scenario.field_kind)
+
     def setup_simulation_thread(self):
         """设置仿真线程 - 修复版"""
         self.simulation_thread = QThread()
@@ -4746,7 +4788,13 @@ class CoupledSimulationMainWindow(QMainWindow):
         # 重置的 ack。GUI 侧只有在收到它之后才归零界面（见 on_reset_completed），
         # 所以这里必须用队列连接，不能 Blocking：阻塞会把主线程卡在 worker 的
         # 清空过程中，而 8 s 看门狗正是用来兜住"ack 永远没回来"的情况。
-        self.simulation_worker.reset_completed.connect(self.on_reset_completed)
+        # 显式写 QueuedConnection 是必需的，不是保险：实测这台机器上 worker 的槽
+        # 是在主线程的事件循环里执行的（`worker.thread()` 是仿真线程、但
+        # `QThread.currentThread()` 是主线程），默认的 AutoConnection 据此判成
+        # "同线程"而走 Direct —— ack 会在 `reset_all()` 内部就地执行，比排在后面
+        # 的空帧还早，界归完零紧接着就被在途帧画回去。
+        self.simulation_worker.reset_completed.connect(
+            self.on_reset_completed, Qt.QueuedConnection)
 
         # 控制类调用全部排队到 worker 线程（显式 QueuedConnection，不依赖默认推断）。
         self.worker_start_requested.connect(
@@ -4790,33 +4838,9 @@ class CoupledSimulationMainWindow(QMainWindow):
             self.simulation_worker.set_particle_log_scale, Qt.QueuedConnection)
         self.worker_reset_requested.connect(
             self.simulation_worker.reset_all, Qt.QueuedConnection)
-        # 把主窗口当前物理子步数补发给 worker。
-        self.worker_substeps_requested.emit(self._physics_substeps)
-        # 动力学倍率同样补发：化学标签页在 worker 存在之前就已构建。
-        self.worker_kinetics_scale_requested.emit(self._kinetics_time_scale)
-        self.worker_chem_ratio_requested.emit(self._chem_step_ratio)
-        self.worker_chem_dt_requested.emit(self._chem_dt)
-        self.worker_chem_real_time_requested.emit(self._chem_real_time)
-        # 浓度与晶粒半径同理：化学标签页/物质面板在 worker 存在之前就已构建，
-        # 用户可能在 start_simulation_thread 之前就来回调过滑块。
-        for fluid_type, molarity in sorted(self._liquid_molarity.items()):
-            self.worker_liquid_concentration_requested.emit(fluid_type, molarity)
-        self.worker_grain_radius_requested.emit(self._grain_radius_mm)
-        # 加热/容器/燃烧设置在界面构建时就有默认值，这里一并补发。
-        self.worker_heater_requested.emit(
-            self._heater_power_w, self._heater_region_fraction,
-            self._heater_enabled)
-        self.worker_vessel_requested.emit(
-            self._vessel_mode, self._vessel_preset)
-        self.worker_combustion_requested.emit(
-            self._combustion_enabled,
-            math.inf if self._ignition_auto else self._ignition_threshold_c)
-        self.worker_fire_requested.emit(
-            self._fire_enabled, self._fire_spread_mm_s,
-            self._fire_reach_mm, self._fire_spark_mm)
-        # init_ui 阶段 worker 还不存在，场景里选的分布图指标没发出去；这里补发。
-        if self.current_scenario is not None:
-            self.worker_field_kind_requested.emit(self.current_scenario.field_kind)
+        # 开机时界面控件里的值就是"实际配置"，worker 是在 init_ui 之后才存在的，
+        # 所以这批补发一遍；同一批也用在重置后恢复默认（见 _resend_device_settings）。
+        self._resend_device_settings()
         # 补发全部排在 worker 的事件队列里，这一发排在它们后面，所以 worker 记下
         # 的重置基线 = 界面补发之后的配置，而不是 worker 自己的字面量默认值。
         self.worker_settings_baseline_requested.connect(
@@ -5229,6 +5253,9 @@ class CoupledSimulationMainWindow(QMainWindow):
             self._sync_conc_controls(self._conc_fluid)
         # 分布指标跟着当前场景回位（重置不清场景）
         self._apply_scenario_field(self.current_scenario)
+        # 整批重发一次：成对控件逐只回位时，先回的开关会拿同伴的旧值推一发（实测
+        # 让 worker 短暂停在 1234 W）。重发保证"队列里最后一发是成套的默认值"。
+        self._resend_device_settings()
 
     def reset_camera_view(self):
         """重置摄像机视图到默认位置"""
