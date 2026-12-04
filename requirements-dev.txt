@@ -1,0 +1,4 @@
+# 开发/测试依赖（requirements.txt 只管跑起来需要的东西）
+# 装法：./.venv/Scripts/python.exe -m pip install -r requirements-dev.txt
+pytest>=8
+pytest-timeout>=2.2
