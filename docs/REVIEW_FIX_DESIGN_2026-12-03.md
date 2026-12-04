@@ -273,13 +273,16 @@ def truncate_particles(self, n_active: int) -> None: ...   # 为撤销准备（�
 | 编号 | 断言 |
 |---|---|
 | A3 | 投放 8 粒子 + 推进 5 帧 → 重置 → `mesh.current_particle_num==0`；`coupled_sim.frame_count==0`；`accumulated_chem_dt==0`；`_particle_solutions is None`；`renderer.particle_count==0` 且 `colored_particle_count==0`；所有固/气库存为空；`inventory_table.rowCount()==0` |
-| A4 | 重置 → 再投放 → 步进一帧：无异常；粒子 id **单调且唯一**。**Taichi 下 id 从 `_n_boundary`（≈61936）重新开始，不是从 0**；CPU 下从 0 开始。评审写的"id 从 0 重新连续"只对 CPU 成立 |
+| A4 | 重置 → 再投放 → 步进一帧：无异常；粒子 id **唯一且从 `_n_boundary` 重新连续分配**。**Taichi 下 `_n_boundary` 实测 = 14976（评审写的 ≈61936 不对），不是从 0**；CPU 下从 0 开始。注意 `mesh.particle_ids` 是按引擎行序压紧导出的，行序每帧被 `counting_sort` 打乱，所以"单调"只能对**排序后的 id 集合**成立，不能对导出顺序断言 |
 | A5 | 任意时刻 `particle_label` 的文本 == `mesh.current_particle_num` == 最近一帧 `stats["n_particles"]`。建议在 `on_simulation_update` 里加一条 dev 断言，先把现状的偏差暴露出来 |
 
-测试落点：
+测试落点（已落地）：
 
-- `test_gui_worker_settings.py` 扩展（headless、stub mesh/rm）：`test_reset_all_clears_worker_state_and_acks`、`test_reset_all_tolerates_missing_coupled_sim`、`test_reset_ui_ack_ordering`（模拟旧信号先于 ack，断言最终 UI 为 0）。
-- 真机集成测试标记 `@pytest.mark.slow`（需 taichi + phreeqcrm）：`test_reset_returns_to_initial_background`（重置后取 `_initial_equilibrium_conc` 与启动值对照，pH≈6.997 量级）。
+- `test_gui_worker_settings.py`（headless、stub mesh/rm，秒级）：worker 清场顺序与 ack、`coupled_sim` 缺席时仍可重置、后端失败 ack 带 False 且不推空帧、默认基线跟随界面补发；界面侧"旧帧先于 ack 也不把数字刷回去"、失败 ack 保留现场、看门狗超时不装成功、worker 未就绪时拒绝请求。
+- `test_clear_all.py`（真 CUDA / 真 SPlisHSPlasH，`@slow`）：清空后行数退回 `_n_boundary`、墙粒子位置逐位不变、**先跑两步物理再清空**的回归、重投放 id 从 `_n_boundary` 重新开始、CPU 侧以引擎自己的 `numActiveParticles()` 为准。
+- `test_reset_acceptance.py`（完整主窗口 + 真 CUDA + 真 PhreeqcRM，`@slow`，实测 7.4 s）：A3（引擎/化学/渲染/库存/相机/按钮全清）、A4（重置后再投放再步进，id 从 14976 重新连续）、A5（标签 == 引擎 == `stats`），外加"每一项 worker 镜像与每一个控件都回到开机快照"和"本用例拧过的控件必须都在恢复清单里"（防清单漏项造成假绿）。**整段 GUI 流程跑在子进程里**：`phreeqc_config._register_rm` 守卫"本进程只允许一条化学初始化路径"，而顶层 QWidget 会把 窗口 → worker → coupled_sim → rm 整条链一直留活，同进程跑会让后续 `test_water_activity.py`/`test_reset_state.py` 的自建 rm 被拒（实测 4 failed + 1 error）。子进程 dump 测量 JSON、父进程逐条断言，既守住 rm 台账又保住逐条用例名。
+
+仍未覆盖：`test_reset_returns_to_initial_background`（重置后把 `_initial_equilibrium_conc` 与启动值逐项对照，pH≈6.997 量级）——需要真 PhreeqcRM 的化学读数比对，目前只有探针级证据。
 
 ### 3.8 工作量
 
