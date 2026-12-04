@@ -69,6 +69,23 @@ def _empty_equilibrium_phases_block_input(block_index: int) -> str:
     return "EQUILIBRIUM_PHASES %d\nEND\n" % int(block_index)
 
 
+# 清空 GAS_PHASE 用的空块，语义与上面的空平衡相块完全对称。
+# 【2026-12-04 真机探针 _scratch_reset_probe.py 实测】清空气相**只有这一条路**：
+#   - InitialGasPhases2Module([-1]*n) 返回 0、RunCells 也 0，但 g_O2(g) 分毫未动
+#     （跑两次 RunCells 一样，没有延迟生效）；
+#   - SetGasCompMoles([0.0]*n) 返回 0，下一次 RunCells 又从水相氧库里再生
+#     1.05e-07 mol，还伴随成串 "WARNING: 1 delta equal NaN"；
+#   - 指向 GAS_PHASE 空块 → g_O2 精确 0.0000e+00，且块号可同号重复 RunString。
+# 空块连 -fixed_volume 都不写，GetGasPhaseVolume 随之读回 0.0（保留
+# -fixed_volume 的"零摩尔块"会把空腔体积留在原值，按单元记气相体积时是脏数据）。
+_EMPTY_GAS_BLOCK_INDEX = 3_000_000
+
+
+def _empty_gas_phase_block_input(block_index: int) -> str:
+    """构造一个"没有任何气体组分"的 GAS_PHASE 块，用于清空某单元的气相。"""
+    return "GAS_PHASE %d\nEND\n" % int(block_index)
+
+
 # ==================== 日志配置 ====================
 # 原实现每帧写数十条 DEBUG 诊断，实测 26 s 追加 3.4 MB，历史文件已到 100 MB。
 # 现在 DEBUG 一律不落盘（需要时 PHREEGUI_LOG_LEVEL=DEBUG 显式打开），
@@ -2264,37 +2281,28 @@ class CoupledSimulation:
         return [i for i, name in enumerate(self.comp_names) if name not in major]
 
         
-    def _initialize_particle_chemistry(self) -> None:
-        """计算初始平衡场（供空单元背景使用），并为已存在的粒子播种化学状态。
+    def _reset_cell_field_to_background(self) -> np.ndarray:
+        """把整个化学场刷回"中性水瞬时平衡"，并刷新纯水背景缓存。
 
-        【修复 b7 / 决策 D1】原实现第一件事就是"没粒子就直接 return"。
-        在"点一下才生成粒子"的新形态下，启动时永远是 0 个粒子，于是
-        _initial_equilibrium_conc 永远是 None，_run_chemical_step 只能走
-        那条手写死值（1.433e-25）的兜底分支——第一批粒子必然把 PHREEQC 打死。
-        现在：单元场的平衡计算无条件做（它只依赖单元浓度，与粒子无关），
-        只有"把结果广播给粒子"这一步才按粒子存在与否跳过。
+        `initialize()` 与 `reset_state()` 共用这一份：两者要的结果本来就一样 ——
+        `_initial_equilibrium_conc` 是后续每一步空单元的化学背景，
+        `pure_water_cells` 是"这一格本来就什么都没有"的判据（§3.4 第 5 步）。
+        返回 (n_cells, n_comps) 平衡浓度，供粒子播种直接取用。
+
+        注意这只刷**浓度**。2026-12-04 探针实测：SetTime+SetConcentrations+
+        RunCells 之后固相库存仍是 1.76e+01 mol、气相仍是 2.53e-03 mol，
+        所以"清空库存"必须另外走 `_clear_phreeqc_inventories()`，别指望刷浓度。
         """
-        ids = self._active_ids()
-        n_particles = int(ids.size)
-
-        _chem_logger.info(
-            "初始化化学状态：当前活跃粒子 %d 个，ids=%s",
-            n_particles, ids[:16].tolist())
-
-        if self.n_comps == 0 or not self.comp_names:
-            self._sync_components()
-
-        if self.rm is None:
-            raise RuntimeError(
-                "PhreeqcRM 实例不可用，无法计算初始平衡场。"
-                "（决策 D4：禁止退回到手写死浓度继续跑。）")
-
-        # ── 1) 单元场：无条件算一次瞬时平衡，缓存成"纯水背景" ──
         # 【发现 1 修复】读写浓度/跑反应之前必须先确认 rm 已经 CreateMapping。
         # 实测在未映射的 rm 上调 GetConcentrations() 是进程级段错误
         # （exit 139，D:\tmp_pg_verify\impl\raw_raw.log），Python 层拦不住，
         # 只能在这种合法调用序列的入口先拦下来。
-        require_rm_mapped(self.rm, "CoupledSimulation._initialize_particle_chemistry")
+        if self.rm is None:
+            raise RuntimeError(
+                "PhreeqcRM 实例不可用，无法计算中性水背景平衡场。"
+                "（决策 D4：禁止退回到手写死浓度继续跑。）")
+        require_rm_mapped(self.rm, "CoupledSimulation._reset_cell_field_to_background")
+
         self.rm.SetTime(0.0)
         self.rm.SetTimeStep(0.0)          # 瞬时平衡
         self.rm.SetConcentrations(self._create_initial_concentration_array_for_phreeqcrm())
@@ -2320,8 +2328,32 @@ class CoupledSimulation:
         self.pure_water_cells = (
             np.all(cell_conc[:, other_idx] == 0.0, axis=1)
             if other_idx else np.ones(n_cells, dtype=bool))
-        _chem_logger.info("初始化时识别到 %d 个纯水单元",
-                          int(np.sum(self.pure_water_cells)))
+        _chem_logger.info("中性水背景平衡场就绪：%d/%d 个单元是纯水",
+                          int(np.sum(self.pure_water_cells)), n_cells)
+        return cell_conc
+
+    def _initialize_particle_chemistry(self) -> None:
+        """计算初始平衡场（供空单元背景使用），并为已存在的粒子播种化学状态。
+
+        【修复 b7 / 决策 D1】原实现第一件事就是"没粒子就直接 return"。
+        在"点一下才生成粒子"的新形态下，启动时永远是 0 个粒子，于是
+        _initial_equilibrium_conc 永远是 None，_run_chemical_step 只能走
+        那条手写死值（1.433e-25）的兜底分支——第一批粒子必然把 PHREEQC 打死。
+        现在：单元场的平衡计算无条件做（它只依赖单元浓度，与粒子无关），
+        只有"把结果广播给粒子"这一步才按粒子存在与否跳过。
+        """
+        ids = self._active_ids()
+        n_particles = int(ids.size)
+
+        _chem_logger.info(
+            "初始化化学状态：当前活跃粒子 %d 个，ids=%s",
+            n_particles, ids[:16].tolist())
+
+        if self.n_comps == 0 or not self.comp_names:
+            self._sync_components()
+
+        # ── 1) 单元场：无条件算一次瞬时平衡，缓存成"纯水背景" ──
+        cell_conc = self._reset_cell_field_to_background()
 
         # ── 2) 粒子：只给"已存在且尚未播种"的粒子按稳定 id 补中性水初值 ──
         if n_particles > 0:
@@ -2428,6 +2460,150 @@ class CoupledSimulation:
         self._initialize_particle_chemistry()
 
         _chem_logger.info("化学系统初始化完毕")
+
+    # ------------------------------------------------------------------
+    # 重置（§3.1 契约 / §3.2-B 状态清单）
+    # ------------------------------------------------------------------
+
+    def _clear_phreeqc_inventories(self) -> None:
+        """把 rm 里所有单元的固相/气相库存清空（复用实例，绝不重建，决策 D7）。
+
+        三步的机制全部来自 2026-12-04 真机探针（`_scratch_reset_probe.py`，
+        结论表在 docs/REVIEW_FIX_DESIGN_2026-12-03.md §3.4）：
+
+        1. 空块可以同号重复 `RunString` 定义（实测连发三次返回 `[0,0,0]`），
+           所以"每次重置都重发一遍"是安全的，不需要"只定义一次"的状态机。
+        2. 清相只能靠"把单元指向空块"：`InitialGasPhases2Module([-1]*n)` 实测
+           清不动气相（RunCells 跑两次也一样），`SetGasCompMoles` 写零会在下一次
+           RunCells 从水相氧库里再生 1.05e-07 mol。
+        3. 下发之前必须先恢复**全映射**：上一步化学用的是稀疏映射
+           （`_run_chemical_step:3795` 把不显著单元置 -1），而那些单元正是
+           库存最可能残留在 rm 里的地方 —— 置 -1 的单元收不到
+           `Initial*2Module`，只恢复 Python 侧数组就等于没清。
+        """
+        n_cells = self.chem_field.n_cells
+        if self.rm is None:
+            raise RuntimeError(
+                "CoupledSimulation.reset_state 需要 PhreeqcRM；rm 为 None 时"
+                "无法清空相库存。（决策 D7/D4：不静默跳过。）")
+        require_rm_mapped(self.rm, "CoupledSimulation._clear_phreeqc_inventories")
+
+        status = self.rm.RunString(False, True, True,
+            _empty_equilibrium_phases_block_input(_EMPTY_EQ_BLOCK_INDEX)
+            + _empty_gas_phase_block_input(_EMPTY_GAS_BLOCK_INDEX))
+        if status != 0:
+            raise RuntimeError(
+                f"重置用的空相块被 PHREEQC 拒绝 (status={status})")
+
+        self.rm.CreateMapping(list(range(n_cells)))
+        mark_rm_mapped(self.rm, "CoupledSimulation._clear_phreeqc_inventories")
+
+        for label, assign, block in (
+            ("平衡相", self.rm.InitialEquilibriumPhases2Module, _EMPTY_EQ_BLOCK_INDEX),
+            ("气相", self.rm.InitialGasPhases2Module, _EMPTY_GAS_BLOCK_INDEX),
+        ):
+            status = assign([block] * n_cells)
+            if status != 0:
+                raise RuntimeError(
+                    f"重置清空{label}失败 (status={status})，块号={block}")
+
+    def reset_state(self) -> None:
+        """恢复到"刚 initialize 完、尚未投放"的状态。
+
+        与 `initialize()` 的差别只有三处，其余状态一律回到初始化后的样子：
+
+        - 不重建 PhreeqcRM（决策 D7：全进程只允许一个实例，销毁重建会撞
+          `_register_rm` 单例守卫）；
+        - 不重画化学域与温度场几何（容器没变，`_sync_domain_with_mesh` 的结果保留）；
+        - 组分表、已定义的相块与块号计数器只增不减：`_registered_substances`、
+          `_next_solid_block`、`_next_gas_block`、`n_comps`、`comp_names` 全部保留，
+          回退号段会撞上 rm 里已经定义过的历史块。
+
+        设备**配置**（加热器、容器、燃烧、火焰、浓度设置）不在这里恢复默认 ——
+        配置的单一真源在界面控件里，由重置入口把默认值回灌后重新下发
+        （用户裁决 3："全恢复默认"）。本函数只保证"模型里不再有上一次投放的
+        残留状态"，否则新配置会被旧库存继续污染。
+
+        前置：物理侧的粒子已由 worker 清掉（`MeshSystem.clear_all()`），
+        本函数之后引擎里必须已经 0 个粒子。
+        """
+        n_cells = self.chem_field.n_cells
+
+        # ── 1) rm 侧：清库存 → 全映射 → 重建中性水背景 ──
+        self._clear_phreeqc_inventories()
+        self._reset_cell_field_to_background()
+
+        # ── 2) 粒子化学状态（决策 D3：按稳定 particleId 索引）──
+        # 置 None 而不是清零：粒子已经没了，留着只是把上一次的浓度当成真相。
+        # 下次投放时 _ensure_solution_rows 会按需重建。
+        self._particle_solutions = None
+        self._particle_solution_ready = None
+        self._particle_cell_ids = None
+        self._row_ids = None
+        self._fluid_type_by_id = None
+        self._liquid_fuel_fraction = None
+
+        # ── 3) 化学单元场与相分配 ──
+        self.chem_field.reset_cell_assignments()
+        self.chem_field.reaction_dt = 0.0
+        self.chem_field.phreeqc_conc = np.zeros(
+            n_cells * self.n_comps, dtype=np.float64)
+        self._chem_mapped_mask = None
+        self._chem_mapped_frame = -1
+        self._chem_step_executed = False
+
+        # ── 4) 固/气/残渣/待注入库存：每单元回到空字典 ──
+        self._solid_phase_moles = [{} for _ in range(n_cells)]
+        self._gas_comp_moles = [{} for _ in range(n_cells)]
+        self._solid_kinetics = [{} for _ in range(n_cells)]
+        self._residue_moles = [{} for _ in range(n_cells)]
+        self._pending_solution_moles = [{} for _ in range(n_cells)]
+        # 待下发集合必须一起清：_reapply_phase_assignments 会跳过
+        # _gas_kinetic_cells 里的单元，残留的 key 会让重置后第一次投放漏下发。
+        self._pending_phase_cells.clear()
+        self._pending_gas_cells.clear()
+        self._gas_kinetic_cells.clear()
+        # Python 侧数组回到 -1（"该单元没有相块"）。rm 侧已经是空块，
+        # 之后任何一次 _reapply_phase_assignments 传 -1 都不会把它改回来。
+        self._equilibrium_phase_assignment = np.full(n_cells, -1, dtype=np.int32)
+        self._gas_phase_assignment = np.full(n_cells, -1, dtype=np.int32)
+        self._gas_transfer_area = np.zeros(n_cells, dtype=np.float64)
+        self._phase_molar_mass_g = {}
+
+        # ── 5) 时钟与帧号 ──
+        self.frame_count = 0
+        self.accumulated_chem_dt = 0.0
+        self.reset_chem_clock()
+
+        # ── 6) 热学 / 容器 / 火头 / 燃烧：状态清零，配置留给界面回灌 ──
+        self.thermal.reset()
+        self.vessel.reset()
+        self.fire.reset()
+        self._fire_burning_keys = {}
+        self.headspace_pressure_bar = self.vessel.last_pressure_bar
+        self._water_activity_by_cell = np.ones(n_cells, dtype=np.float64)
+        self._warned_missing_a_h2o = False
+        self._last_vapor_moles = np.zeros(n_cells, dtype=np.float64)
+
+        # ── 7) 放热与相变统计 ──
+        for name in ("_combustion_heat_w", "_oxidizer_heat_w",
+                     "_gas_combination_heat_w", "_decomposition_heat_w",
+                     "_h2o2_heat_w", "_sublimation_heat_w"):
+            getattr(self, name).fill(0.0)
+        self._oxidizer_o2_used_mol = 0.0
+        self._last_phase_transition_stats = {
+            key: 0.0 for key in self._last_phase_transition_stats}
+        self._frame_observations = {}
+
+        # ── 8) 孔隙气体薄层：下一帧按大气重新铺氧 ──
+        self.gas_film.species_moles = [{} for _ in range(n_cells)]
+        self._gas_film_seeded = False
+
+        self.failure_reason = None
+        _chem_logger.info(
+            "耦合系统已重置：0 粒子、%d 单元全部回到中性水背景（纯水单元 %d），"
+            "组分 %d 个与相块号段按 D7 保留",
+            n_cells, int(np.sum(self.pure_water_cells)), self.n_comps)
 
     # ------------------------------------------------------------------
     # 粒子位置获取

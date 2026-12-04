@@ -104,6 +104,8 @@
 ### 3.1 契约（用户可观察）
 
 > 重置 = 在 worker 线程内原子地销毁当前所有粒子、固/气库存与化学/热学/火头状态，把物理、化学、渲染恢复为"刚完成 initialize、尚未投放"的状态；PhreeqcRM 实例与数据库不重建。UI 在收到完成 ack 之后才显示 0，任何时刻不得先归零后清场。
+>
+> 裁决 3/4 补两条：**设备设置（加热器/容器/燃烧/火焰/浓度等）一并恢复代码默认值**（不只是清运行状态），**相机复位**（复用 `reset_camera_view`）。这两项都在 GUI 侧、ack 之后执行，worker 只负责把 rm 侧镜像按默认值重新下发一遍。
 
 ### 3.2 状态清点表（重置必须覆盖的全部状态）
 
@@ -117,7 +119,7 @@
 | `ph_accounting` | 全键归零 |
 | `_solid_batches` / `_bubbles` / `_pending_bubble_clusters` | `clear()` |
 | `_bubble_serial` | `0` |
-| 设置镜像（`liquid_molarity`、`solid_grain_radius_m`、heater/vessel/combustion/fire、速度、子步、化学步参数、分布指标） | **保留**，重置后重新下发一次 `_apply_chem_settings()` 即可 |
+| 设置镜像（`liquid_molarity`、`solid_grain_radius_m`、heater/vessel/combustion/fire、速度、子步、化学步参数、分布指标） | **恢复为代码默认值**（裁决 3：重置=全恢复默认），随后按默认值重新下发一次 `_apply_chem_settings()` 与 heater/vessel/combustion/fire 参数。注意镜像本身不是真源：worker 里的值只有 GUI 再推一遍才会变 |
 
 #### B. `CoupledSimulation`（`coupled_simulation.py:292-509`）
 
@@ -135,8 +137,8 @@
 | `_gas_transfer_area` | 归零 |
 | `_phase_molar_mass_g` / `_fire_burning_keys` / `_water_activity_by_cell` | 清空 / 清空 / 全 1 |
 | `_combustion_heat_w` / `_oxidizer_heat_w` / `_oxidizer_o2_used_mol` / `_last_vapor_moles` / `_decomposition_heat_w` / `_h2o2_heat_w` / `_last_phase_transition_stats` | 归零/重置 |
-| `thermal` / `vessel` / `fire` | `thermal.reset()`（`:373`）、`vessel.reset()`（`:243`）、`fire.reset()`（`:318`）；三者都保留各自配置（加热器/开口/蔓延参数） |
-| `combustion` | 无状态，配置保留 |
+| `thermal` / `vessel` / `fire` | `thermal.reset()`（`:373`）、`vessel.reset()`（`:243`）、`fire.reset()`（`:318`）；三个 `reset()` 都只清状态、保留各自配置（加热器/开口/蔓延参数），设备参数按裁决 3 由 GUI 在 ack 之后重新下发**代码默认值** |
+| `combustion` | 无状态；其参数同样按裁决 3 由 GUI 重新下发默认值 |
 | `gas_film.species_moles` / `_gas_film_seeded` | 每单元 `{}` / `False`（下一帧按大气重新铺氧） |
 | `headspace_pressure_bar` / `failure_reason` | 由 `vessel.reset()` 后的值重取 / `None` |
 | `_registered_substances` / `_next_solid_block` / `_next_gas_block` / `n_comps` / `comp_names` | **保留**（rm 侧只增不减，计数器保持单调） |
@@ -160,7 +162,7 @@
 
 #### E. GUI（主线程，在 ack 之后执行）
 
-`frame_label`、`particle_label`、`chem_step_label`、`chem_time_label`、温度/压力/燃烧/火焰/容器标签、`concentration_viz`、`last_ph_data`、`last_particle_field`、`_flame_rgb/_flame_mask`、`_phase_totals`、`inventory_table` 行数、`inventory_summary`、色标、`_pressure_warn/_vessel_burst_shown/_fire_warn`。**相机不复位**（另设"重置视角"按钮，`reset_camera_view:4882`）。
+`frame_label`、`particle_label`、`chem_step_label`、`chem_time_label`、温度/压力/燃烧/火焰/容器标签、`concentration_viz`、`last_ph_data`、`last_particle_field`、`_flame_rgb/_flame_mask`、`_phase_totals`、`inventory_table` 行数、`inventory_summary`、色标、`_pressure_warn/_vessel_burst_shown/_fire_warn`。**相机复位**（裁决 4：重置连同视角一起回到默认，直接复用 `reset_camera_view`，`coupled_chemistry_physics_gui.py:4893`；本条推翻了本文档早期的"相机不复位"推荐）。设备滑块/输入框也在这一刻回到代码默认值（裁决 3），且必须在 ack 之后改，避免旧帧信号把 UI 又刷回去。
 
 ### 3.3 线程模型与信号顺序（最容易写错的地方）
 
@@ -199,13 +201,17 @@ reset_simulation()
 在 `CoupledSimulation.reset_state()` 内、物理清空之后执行：
 
 1. `require_rm_mapped(rm, "reset_state")`（映射在应用启动 `initialize_grid_distribution` 时已建立，`phreeqc_config.py:894`；此处只做护栏）。
-2. 确保"空平衡相块"已在 rm 中定义：`RunString(False, True, True, _empty_equilibrium_phases_block_input(_EMPTY_EQ_BLOCK_INDEX))`。
-3. 全单元强制指向空块/无气相：
+2. 确保"空平衡相块"与"空气相块"已在 rm 中定义（两者都可同号重复 `RunString`，实测见下）：
+   - `EQUILIBRIUM_PHASES _EMPTY_EQ_BLOCK_INDEX` / `END`；
+   - `GAS_PHASE _EMPTY_GAS_BLOCK_INDEX` / `END`（新增常量，与空 EQ 块对称）。
+3. 全单元强制指向两个空块：
    - `InitialEquilibriumPhases2Module([_EMPTY_EQ_BLOCK_INDEX] * n_cells)`；
-   - `InitialGasPhases2Module([-1] * n_cells)`。
+   - `InitialGasPhases2Module([_EMPTY_GAS_BLOCK_INDEX] * n_cells)`。
+   **不要用 `[-1]*n`** —— 实测清不动气相（下表）。
 4. `SetTime(0.0)`；`SetTimeStep(0.0)`；`SetConcentrations(_create_initial_concentration_array_for_phreeqcrm())`；`RunCells()`。
 5. 用 `GetConcentrations()` 重算 `_initial_equilibrium_conc` 与 `pure_water_cells`（等价于把 `_initialize_particle_chemistry` 的"单元场"部分抽成 `_reset_cell_field_to_background()` 复用；粒子部分因 0 粒子自然跳过）。
 6. `accumulated_chem_dt=0` 后，下一步化学步的 `rm.SetTime(accumulated_chem_dt)`（`coupled_simulation.py:3656`）自然从 0 起算。
+7. 重置还要清 `_pending_phase_cells` / `_pending_gas_cells` / `_gas_kinetic_cells` / `_reapply` 缓存：`_reapply_phase_assignments`（`:1952`）会跳过 `_gas_kinetic_cells` 里的单元，残留的 key 会让重置后的第一次下发漏掉这些单元。
 
 **必须保留**：
 
@@ -213,11 +219,24 @@ reset_simulation()
 - `n_comps` / `comp_names` / `_registered_substances`（组分与 SELECTED_OUTPUT 列只增不减，删不掉也不必删）；
 - `_next_solid_block` / `_next_gas_block`（**不要**归零：块号在 rm 内部已定义过，回退号段可能撞上历史块）。
 
-**待探针验证的三件事**（写代码前先做 10 行小探针，别凭猜测）：
+**探针已实测（2026-12-04，`_scratch_reset_probe.py` + `_scratch_reset_probe.log`，4 单元 / 真 `phreeqc_merged.dat` / Sylvite+O2(g)，ALL PASS）**：
 
-1. `EQUILIBRIUM_PHASES 2000000` 同号块**重复定义**是否被接受（每次 reset 都会重发一次）；若报错，改为"仅首次定义，后续只做 `InitialEquilibriumPhases2Module`"。
-2. `InitialGasPhases2Module([-1]*n)` 是否等于"清空气相"（当前生产代码只在存在 `>=0` 分配时调用它，`_reapply_phase_assignments:1867-1870`，-1 的清空语义从未被实测）。
-3. `RunCells(t=0, dt=0)` 之后，PHREEQC 动力学状态是否完全归零（若否，补充一次 `SetTimeStep(0)` + 初值浓度覆盖的行为验证，并把结论写进验收测试）。
+| 问题 | 实测结论 |
+|---|---|
+| 空 `EQUILIBRIUM_PHASES 2000000` 同号重复定义 | **可用**：连发三次 `RunString` 返回 `[0,0,0]`、`err=''`。每次 reset 重发一次是安全的。 |
+| 空 EQ 块真的清固相？ | **可用**：`Sylvite 1.8790e+01 → 0.0000e+00` mol。 |
+| `InitialGasPhases2Module([-1]*n)` 清空气相？ | **不可用**：`status=0`、`RunCells=0`，`g_O2(g)` 仍 `2.5311e-03` mol；第二次 `RunCells` 仍不动（无延迟生效）。第二轮 GUI 真机路径同样结论（`2.8475e-05` 分毫未动）。 |
+| `SetGasCompMoles([0.0]*n)` 清空气相？ | **不可用**：返回 0，但下一次 `RunCells` 从水相氧库里再生 `1.0469e-07` mol，且伴随成串 `WARNING: 1 delta equal NaN`。 |
+| 空 `GAS_PHASE` 块清空气相？ | **可用**：零摩尔块（只写 `-fixed_volume`）与纯空块（连 `-fixed_volume` 都不写）都把 `g_O2` 清到 `0.0000e+00`。差别只在 `GetGasPhaseVolume`：零摩尔块保留 0.756 L 空腔，纯空块读回 `0.0`。生产按单元记气相体积 → 用纯空块。 |
+| 只刷浓度（不显式清相）够不够？ | **不够**：`SetTime+SetConcentrations+RunCells` 后 `Sylvite` 仍 `1.7579e+01`、`g_O2` 仍 `2.5311e-03`。重置**必须**显式清相。 |
+| 复用 rm 的重置是否一次性？ | **不是**：重置序列返回码全 0，固/气精确 0，`pH 6.9974`；重置后重新投放得到与首次逐位相同的 `Sylvite=1.8790e+01`、`g_O2=1.2876e-03`；连按两次重置仍全 0 + 中性 pH。 |
+| 重置后浓度口径 | 溶质组分（中性水里本是 0）精确 `0.000e+00`；`H/O` 只有 `1.58e-04` 相对偏差（PHREEQC 把过定的 `H=2·O` 微调到电荷平衡，属正常）。验收断言按"溶质精确 0 + 水量相对 <1e-3"写，不要用单一绝对阈值。<br>**`Charge` 必须单独用绝对阈值**：它是电中性残差而不是组分，数值随组分表在 `2.2e-22`（启动/二次重置）与 `-2.7e-16`（第一次重置，此时已被投放撑出 C/Cl/K 组分）之间跳，按相对判会报 `1.36e-3` 的假失败。实测见 `_scratch_reset_charge.py`。 |
+
+另外两条接线顺序也是本轮实测到的（少一步就 `exit(127)`，写 `reset_state` 时同样适用）：
+
+- `CreateMapping` 之前必须逐单元 `InitialPhreeqcCell2Module(1, [i])`，否则 `RunCells` 报 `Solutions not defined for these cells` 直接 abort（生产在 `phreeqc_config.py:876-877` 已这么做，重置沿用同一实例所以不需要重做）。
+- 注册新相会扩组分表（`Sylvite` 带进 `K`、`Cl`），此后任何 `SetConcentrations` 都必须按 `GetComponents()` 重建数组，不能复用注册前那份。
+
 
 ### 3.5 两后端新增 API
 
