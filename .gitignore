@@ -63,3 +63,20 @@ excel_cell_reader/
 .continue/
 .kilo/
 .kilocode/
+
+# 一次性探针与其落盘产物（不属于产品代码，都是可重跑的临时件）
+# 探针脚本 _scratch_*.py 留在本机当复现证据，但不进版本库
+_scratch_*/
+_scratch_*.py
+_scratch_*.dat
+_scratch_*.json
+_scratch_*.jsonl
+_scratch_*.png
+# PhreeqcRM / 引擎直接写在工作目录的 .in / .out / 选中输出
+_gp_*.in
+_pm_*
+_pu_*
+_so_*
+_sp*.txt
+_sp_*.in
+selected_output_*.sel
