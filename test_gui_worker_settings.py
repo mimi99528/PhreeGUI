@@ -182,7 +182,7 @@ class TestWorkerFireControls(unittest.TestCase):
         """把 worker 搭到"能打火花"的最小状态：无引擎、无化学。"""
         worker, sim = self._make()
         sim._initialized = True
-        worker.main_window = SimpleNamespace(mesh_system=_StubMesh())
+        worker.mesh_system = _StubMesh()
         anchors = []
 
         def _spark_at(anchor, radius_mm=None):
@@ -449,8 +449,7 @@ class TestWorkerResetAll(unittest.TestCase):
 
     def _make(self, mesh, with_sim=True):
         from unittest.mock import MagicMock
-        worker = gui.SimulationWorker()
-        worker.main_window = SimpleNamespace(mesh_system=mesh)
+        worker = gui.SimulationWorker(mesh_system=mesh)
         # MagicMock 只为让 reset_state/_apply_chem_settings 走得动；
         # 它干了什么是 test_reset_state.py 的事。
         worker.coupled_sim = MagicMock() if with_sim else None
@@ -531,7 +530,7 @@ class TestWorkerResetAll(unittest.TestCase):
 
     def test_missing_backend_acks_false(self):
         worker, events = self._make(_ResetStubMesh())
-        worker.main_window = SimpleNamespace()      # 还没有 mesh_system
+        worker.mesh_system = None      # 还没有注入物理后端
         worker.reset_all()
         acks = [e for e in events if e[0] == "ack"]
         self.assertFalse(acks[0][1])
@@ -725,6 +724,59 @@ class TestModuleSplitKeepsOneDefinition(unittest.TestCase):
         # 是为了让"再往主文件里塞回一大坨"变成一次可见的回归，而不是悄悄发生。
         self.assertLess(len(src.splitlines()), 5400,
                         "主文件行数又涨回拆分前的量级，先确认是不是复制而非引用")
+
+    def test_worker_lives_in_its_own_module_and_needs_no_main_window(self):
+        """worker 搬出去的意义就在于它不再回头看主窗口，这条把住回潮。
+
+        搬完之后 `SimulationWorker` 的全部外部依赖只有构造期注入的
+        `mesh_system` 与 `rm_provider`（见 gui/simulation_worker.py 的 `__init__`）。
+        只要再出现一次 `self.main_window`，"worker 可以脱离 GUI 单测"这个收益就
+        当场作废，而且主文件与新模块会出现两份都能跑的类。
+        """
+        import inspect
+        import coupled_chemistry_physics_gui as main_mod
+        from gui import simulation_worker
+        self.assertIs(main_mod.SimulationWorker,
+                      simulation_worker.SimulationWorker,
+                      "主文件与 gui/simulation_worker.py 各有一份 SimulationWorker")
+        self.assertNotIn("class SimulationWorker",
+                         inspect.getsource(main_mod),
+                         "主文件里又留下了 SimulationWorker 的定义")
+        worker_src = inspect.getsource(simulation_worker)
+        self.assertNotIn("self.main_window", worker_src,
+                         "worker 又开始拿主窗口了：它应该只用构造注入的 "
+                         "mesh_system / rm_provider")
+        # 注入必须在构造期就看得见，不是靠事后塞属性
+        sig = inspect.signature(simulation_worker.SimulationWorker.__init__)
+        self.assertIn("mesh_system", sig.parameters)
+        self.assertIn("rm_provider", sig.parameters)
+        # 行数：worker 那 2234 行搬走后主文件 5248 → 2989 行
+        self.assertLess(len(inspect.getsource(main_mod).splitlines()), 3200,
+                        "主文件又涨回 worker 搬迁前的量级")
+
+    def test_optional_imports_live_in_gui_deps(self):
+        """四段可选导入只有一份（gui/deps.py）。两边各抄一遍迟早会降级行为不一致。"""
+        import inspect
+        import coupled_chemistry_physics_gui as main_mod
+        from gui import deps
+        main_src = inspect.getsource(main_mod)
+        for pattern in ("from coupled_simulation import",
+                        "from vessel_model import",
+                        "from modular_mesh_system.core.mesh_factory import",
+                        "from phreeqc_config import ("):
+            self.assertNotIn(pattern, main_src,
+                             "主文件里又自己写了一段受保护导入（%s），"
+                             "gui/deps.py 的降级规则就成了两套" % pattern)
+        # 化学初始化那一条是故意留在主窗口的：建 PhreeqcRM 是主窗口的职责，
+        # 它不属于"可选导入"，缺了就是硬失败，没有降级分支。
+        self.assertIn("from phreeqc_config import create_fully_initialized_phreeqcrm",
+                      main_src)
+        # 降级时名字必须是 None/{} 而不是"根本不存在"，否则 import 这些名字的
+        # 模块会在导入期就 NameError。
+        for name in ("CoupledSimulation", "CONFIG", "create_mesh_system",
+                     "QOpenGLWrapper"):
+            self.assertTrue(hasattr(deps, name),
+                            "gui/deps.py 缺名字 %s：导入失败时会是 NameError" % name)
 
 
 if __name__ == "__main__":

@@ -622,9 +622,9 @@ class TestGuiBubbleSpawning(unittest.TestCase):
                 len(pos), dtype=np.int32),
         )
         host = SimpleNamespace(
-            main_window=SimpleNamespace(mesh_system=SimpleNamespace(
+            mesh_system=SimpleNamespace(
                 boundary_min=np.array([-0.4, 0.0, -0.4]),
-                boundary_max=np.array([0.4, 1.2, 0.4]))),
+                boundary_max=np.array([0.4, 1.2, 0.4])),
             coupled_sim=coupled,
             gas_bubbles_updated=MagicMock(),
             status_message=MagicMock(),
@@ -641,7 +641,10 @@ class TestGuiBubbleSpawning(unittest.TestCase):
                 "_bubble_piece_count", "_make_bubble_cluster",
                 "_queue_bubble_cluster", "_release_pending_bubble_clusters",
                 "_constrain_bubble_cluster", "_sync_bubble_inventories",
-                "_spawn_bubbles_for_inventory"):
+                "_spawn_bubbles_for_inventory",
+                # 物理后端现在是构造注入的，方法里靠 `_require_mesh()` 取它，
+                # 所以这个护栏也得一起绑到假宿主上。
+                "_require_mesh"):
             setattr(host, name, MethodType(getattr(SimulationWorker, name), host))
         return host
 

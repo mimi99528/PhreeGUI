@@ -683,6 +683,18 @@ P2（wrapper）落地实况（2026-12-04 已做）：
 - 新增回归 `test_gui_worker_settings.py::TestModuleSplitKeepsOneDefinition`：钉"主文件用的类 `is` 新模块里那个对象"+"主文件源码里不得再出现 `class QOpenGLWrapper`"+"行数 < 5400"。三条都验过有牙（把类替换成另一个对象后确定性 FAILED）。
 - 结果：主文件 5713 → **5248 行**，`gui/opengl_widget.py` 502 行；全量 `pytest` 398 passed、整机验收 `test_reset_acceptance.py` ALL PASS、`scripts/verify.py` ALL PASS。**注意 §8.1 的行数表是按拆分前的 5325 行写的，已经过期**，P3/P4 开工前应重测行范围（见 §6 文档治理）。
 
+P3（worker）落地实况（2026-12-04 已做）：
+
+- `SimulationWorker` 搬到 `gui/simulation_worker.py`（**2294 行**），主文件 5248 → **2989 行**。这一步**不是纯移动**：worker 原本靠 `self.main_window` 反向抓依赖，必须换成构造注入，所以 P2 那种"`ast.dump` 逐字节判等"在这里先天做不到，判等方式改成"结构 + 归一后判等"（见下）。
+- **机器判等（探针 `_scratch_w34_astdiff.py` / `_scratch_w34_normdiff.py`，提交前删除）**：类体方法 66 → 68 个且次序保持，新增的只有 `_current_rm`、`_require_mesh` 两个 helper；31 个类变量的 AST 逐字节相同；把"依赖取法"做同义归一（旧 `self.main_window.mesh_system` / 新 `self.mesh_system` 与 `self._require_mesh(...)` 记作同一个记号，旧 `getattr(窗口,'rm',None)` / 新 `self._current_rm()` 同理）之后，**66 个老方法里 58 个方法体 AST 逐字节相同**，剩下 8 个逐个 diff 全部落在依赖取法那几行：`__init__`（签名换成 `mesh_system=` / `rm_provider=`），`_setup_phreeqcrm_for_coupled_sim`、`initialize_simulation`、`reset_all`、`_simulation_step`、`lazy_initialize_simulation`、`start_simulation`、`add_particles_request`（后者的 `raise RuntimeError('网格系统未初始化，无法添加粒子')` 上移进 `_require_mesh("无法添加粒子")`，文案一字未改）。没有任何一处在移动之外改了算法。
+- **注入形状与 §8.2 的预言不同，这里是记账点**：§8.2 写的是 `SimulationWorker(mesh_system=..., rm=...)`，实际是 `SimulationWorker(mesh_system=..., rm_provider=lambda: ...)`。原因：19 处 `main_window` 引用里 17 处只是绕路要 `mesh_system`（构造期就有），另外 2 处要 `rm`，而 `rm` 要等 `initialize_chemistry_system()` 才创建——构造那一刻它是 `None`，存对象会缓存出一个过期的 `None`，所以给的是"现在能把 PhreeqcRM 给我吗"的可调用对象，每次用重新问一次（旧代码每次 `getattr(窗口, 'rm', None)` 就是这个语义）。物理后端用 `_require_mesh(doing)` 护栏，漏注入在第一次真用到时炸出"网格系统未初始化…"，不拖到点击时才炸。
+- 顺手收掉的一处重复：主文件里那四段"可选导入 + 失败降级"的 `try/except` 抽成 `gui/deps.py`（**68 行**），主窗口和 worker 共用同一批降级规则，不会再各拆一份就走偏。**一个行为差异明确记账**：以前某段导入失败时，那几个名字在主模块里压根不存在（访问即 `NameError`）；现在是 `None`。这个差异只在"依赖装不上"的降级路径上可见，正常路径无影响。
+- **事故一次（教训值得留在文档里）**：第一次搬类体时，两个 helper 用 `# 异步执行相关` 这条注释当插入锚点，结果注释在 `__init__` 体内，helper 连带 `return self.mesh_system` 把 `__init__` 尾巴截断，后半段（`pending_initialization` / `initialization_timer` / `_default_settings`）全成死代码 —— 现象是 `AttributeError: 'SimulationWorker' object has no attribute 'initialization_timer'`，整机验收卡在"化学系统没就绪"（180 s 超时），`pytest` 14 failed + 14 errors。搬类体时锚点要用**下一个 `def` 行**，不要用注释。修好后用 AST 复核 `__init__` 覆盖 73–174 行、三个字段都在。
+- 测试侧同步：`test_coupling.py` / `test_phase_transitions.py` / `test_solid_particles.py` / `test_gui_worker_settings.py` 里的假主窗口 `SimpleNamespace(mesh_system=...)` 直接改成 `mesh_system=...`（不再需要假窗口这层壳），MethodType 绑定名单里补 `_require_mesh`。新增 3 条守卫测试钉住"类只在新模块里定义一次、主文件用的是同一个对象、worker 源码里不得再出现 `self.main_window`、可选导入只住在 `gui/deps.py`"，每条都做过反向验证（把类换掉/名字塞回去会确定性 FAILED）。
+- 副作用一个，翻日志的人会撞上：`logger = logging.getLogger(__name__)`，日志行前缀从 `coupled_chemistry_physics_gui` 变成 `gui.simulation_worker`。
+- 结果：主文件 **2989 行**，`gui/simulation_worker.py` 2294 行 + `gui/deps.py` 68 行；全量 `pytest` **401 passed**（比 P2 时多 3 条 = 新增守卫测试）、`test_reset_acceptance.py` **ALL PASS**、`scripts/verify.py` **ALL PASS**。
+- **P4 顺手要收的残留**：worker→界面的数据信号（`particles_updated`、`inventory_updated`、`particle_flame_updated`、`simulation_updated`、`simulation_initialized`、`status_message`）仍是默认 `AutoConnection`，本机实测解析成 Direct；只有 `static_solids_updated`、`gas_bubbles_updated`、`reset_completed` 三个是显式 Queued（§3.3 实测修正那条）。拆面板会把信号连接表搬动，届时一并处理。
+
 ### 8.6 工作量与收益
 
 | 阶段 | 人日 |

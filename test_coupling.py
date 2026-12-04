@@ -1693,7 +1693,7 @@ class TestFallingSolidsAndBubbles(unittest.TestCase):
             place_gas=place_gas,
         )
         host = SimpleNamespace(
-            main_window=SimpleNamespace(mesh_system=mesh),
+            mesh_system=mesh,
             coupled_sim=coupled,
             gas_bubbles_updated=MagicMock(),
             status_message=MagicMock(),
@@ -1713,7 +1713,8 @@ class TestFallingSolidsAndBubbles(unittest.TestCase):
                 "_sync_bubble_inventories", "_emit_bubbles",
                 "_vent_bubble", "_bubble_cell_for_position",
                 "_push_gas_transfer_areas",
-                "_step_bubbles", "place_substance_request"):
+                "_step_bubbles", "place_substance_request",
+                "_require_mesh"):
             setattr(host, name, MethodType(getattr(SimulationWorker, name), host))
         return host
 

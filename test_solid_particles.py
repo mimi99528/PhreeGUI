@@ -93,7 +93,6 @@ class TestSolidSliding(unittest.TestCase):
     FLOOR_Y = 4 * RADIUS
 
     def _make_worker(self):
-        worker = gui.SimulationWorker()
         mesh = SimpleNamespace(
             boundary_min=np.array([-0.4, 0.0, -0.4], dtype=np.float64),
             boundary_max=np.array([0.4, 1.2, 0.4], dtype=np.float64),
@@ -102,7 +101,8 @@ class TestSolidSliding(unittest.TestCase):
         moved = {}
         mesh.move_static_particles = (
             lambda moves: moved.update(moves) or len(moves))
-        worker.main_window = SimpleNamespace(mesh_system=mesh)
+        # 物理后端现在是构造注入的（worker 不再揣主窗口），所以直接把假后端给它。
+        worker = gui.SimulationWorker(mesh_system=mesh)
         worker.coupled_sim = SimpleNamespace(
             _position_to_cell_id=lambda positions: np.zeros(
                 len(positions), dtype=np.int64),
