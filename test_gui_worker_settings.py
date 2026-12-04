@@ -713,17 +713,81 @@ class TestModuleSplitKeepsOneDefinition(unittest.TestCase):
         import inspect
         import coupled_chemistry_physics_gui as main_mod
         from gui import opengl_widget
-        self.assertIs(main_mod.QOpenGLWrapper, opengl_widget.QOpenGLWrapper,
-                      "主文件用的和 gui/opengl_widget.py 里的不是同一个类："
-                      "多半是主文件里还留着一份副本，改一份等于没改")
+        from gui.panels import right_panel
+        # P4 之后主文件不再直接碰 QOpenGLWrapper：用它的是
+        # gui/panels/right_panel.py，所以判"用的是同一个对象"要对着真正的消费者。
+        self.assertIs(right_panel.QOpenGLWrapper, opengl_widget.QOpenGLWrapper,
+                      "gui/panels/right_panel.py 用的和 gui/opengl_widget.py 里的"
+                      "不是同一个类：多半是某处又留了一份副本，改一份等于没改")
+        self.assertNotIn("class QOpenGLWrapper", inspect.getsource(right_panel),
+                         "gui/panels/right_panel.py 里又定义了 QOpenGLWrapper，"
+                         "gui/opengl_widget.py 那份就成了死代码")
         src = inspect.getsource(main_mod)
         self.assertNotIn("class QOpenGLWrapper", src,
                          "主文件里又出现了 QOpenGLWrapper 的定义，"
                          "gui/opengl_widget.py 那份就成了死代码")
-        # 类体（453 行）搬走后主文件从 5713 行降到 5249 行。把行数也钉住，
-        # 是为了让"再往主文件里塞回一大坨"变成一次可见的回归，而不是悄悄发生。
-        self.assertLess(len(src.splitlines()), 5400,
+        # 行数钉在这里是为了让"再往主文件里塞回一大坨"变成一次可见的回归：
+        # 5713（拆前）→ 5248（P2 搬 wrapper）→ 2989（P3 搬 worker）
+        # → 1939（P4 搬六个面板构建器 + 两个控件）。
+        self.assertLess(len(src.splitlines()), 2100,
                         "主文件行数又涨回拆分前的量级，先确认是不是复制而非引用")
+
+    def test_panel_builders_live_in_their_own_modules_and_main_only_delegates(self):
+        """§8.5 拆分纪律的 P4 版：页签本体只有一份，主文件里那行必须只是委托。
+
+        拆面板最容易出的岔子是"主文件里那份没删干净，两份都能跑"，或者反过来
+        把面板的控件搬进面板对象、主窗口那几十处按名字的读写全落空。所以这里钉三条：
+        构建器本体在新模块、主窗口的 create_xxx 方法体只有一条 return、
+        面板不许反向 import 主文件（那是 import 环）。
+        """
+        import ast
+        import inspect
+        import coupled_chemistry_physics_gui as main_mod
+        from gui.panels import (chemistry_tab, control_tab, left_panel,
+                                monitoring_tab, right_panel, substance_dock)
+        owners = {
+            "create_substance_dock": (substance_dock, "build_substance_dock"),
+            "create_concentration_group": (substance_dock,
+                                           "build_concentration_group"),
+            "create_control_tab": (control_tab, "build_control_tab"),
+            "create_chemistry_tab": (chemistry_tab, "build_chemistry_tab"),
+            "create_left_panel": (left_panel, "build_left_panel"),
+            "create_scenario_tab": (left_panel, "build_scenario_tab"),
+            "create_monitoring_tab": (monitoring_tab, "build_monitoring_tab"),
+            "create_right_panel": (right_panel, "build_right_panel"),
+            "create_placeholder_panel": (right_panel, "build_placeholder_panel"),
+        }
+        for method_name, (module, builder_name) in owners.items():
+            builder = getattr(module, builder_name, None)
+            self.assertIsNotNone(builder,
+                                 f"{module.__name__} 里没有 {builder_name}")
+            method = getattr(main_mod.CoupledSimulationMainWindow, method_name)
+            parsed = ast.parse(inspect.getsource(method).lstrip())
+            statements = [
+                stmt for stmt in parsed.body[0].body
+                if not (isinstance(stmt, ast.Expr)
+                        and isinstance(stmt.value, ast.Constant)
+                        and isinstance(stmt.value.value, str))
+            ]
+            self.assertEqual(len(statements), 1,
+                             f"{method_name} 已经不只是委托，本体可能有两份")
+            self.assertIsInstance(statements[0], ast.Return,
+                                  f"{method_name} 应当只 return 那个构建器")
+            self.assertIn(builder_name, ast.dump(statements[0]),
+                          f"{method_name} 转的不是 {builder_name}")
+            self.assertNotIn(f"def {method_name}", inspect.getsource(module),
+                             f"{module.__name__} 里又留下了 {method_name} 的定义")
+        for module in (chemistry_tab, control_tab, left_panel, monitoring_tab,
+                       right_panel, substance_dock):
+            for node in ast.parse(inspect.getsource(module)).body:
+                if isinstance(node, (ast.Import, ast.ImportFrom)):
+                    names = [alias.name for alias in node.names]
+                    if isinstance(node, ast.ImportFrom):
+                        names.append(node.module or "")
+                    self.assertNotIn(
+                        "coupled_chemistry_physics_gui", names,
+                        f"{module.__name__} 反向 import 了主文件，"
+                        "主文件也 import 它 —— 这就是 import 环")
 
     def test_worker_lives_in_its_own_module_and_needs_no_main_window(self):
         """worker 搬出去的意义就在于它不再回头看主窗口，这条把住回潮。

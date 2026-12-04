@@ -695,6 +695,30 @@ P3（worker）落地实况（2026-12-04 已做）：
 - 结果：主文件 **2989 行**，`gui/simulation_worker.py` 2294 行 + `gui/deps.py` 68 行；全量 `pytest` **401 passed**（比 P2 时多 3 条 = 新增守卫测试）、`test_reset_acceptance.py` **ALL PASS**、`scripts/verify.py` **ALL PASS**。
 - **P4 顺手要收的残留**：worker→界面的数据信号（`particles_updated`、`inventory_updated`、`particle_flame_updated`、`simulation_updated`、`simulation_initialized`、`status_message`）仍是默认 `AutoConnection`，本机实测解析成 Direct；只有 `static_solids_updated`、`gas_bubbles_updated`、`reset_completed` 三个是显式 Queued（§3.3 实测修正那条）。拆面板会把信号连接表搬动，届时一并处理。
 
+P4（面板）落地实况（2026-12-04 已做）：
+
+- 拆出 **8 个模块 + 2 个包 `__init__`**（合计 1308 行），主文件 2989 → **1938 行**（`wc -l`）。迁出的是 11 段模块级/方法级代码共 **1090 行原文**，行号范围逐条记在每个新模块的文件 docstring 里：
+  | 新模块 | 行数 | 搬出去的东西（主文件原行号） |
+  |---|---|---|
+  | `gui/widgets/concentration_viz.py` | 197 | `ChemistryVisualizationWidget`（123-302，180 行） |
+  | `gui/widgets/molarity_spinbox.py` | 20 | `MolaritySpinBox`（305-314，10 行） |
+  | `gui/panels/substance_dock.py` | 207 | `create_substance_dock`（625-755）+ `create_concentration_group`（1456-1485）+ `SUBSTANCE_PHASE_TABS` 常量 |
+  | `gui/panels/control_tab.py` | 324 | `create_control_tab`（932-1225，294 行，最大的一块） |
+  | `gui/panels/chemistry_tab.py` | 103 | `create_chemistry_tab`（1263-1344） |
+  | `gui/panels/left_panel.py` | 142 | `create_left_panel`（853-930）+ `create_scenario_tab`（1227-1261） |
+  | `gui/panels/monitoring_tab.py` | 207 | `create_monitoring_tab`（1492-1671） |
+  | `gui/panels/right_panel.py` | 97 | `create_right_panel`（1912-1948）+ `create_placeholder_panel`（1878-1910） |
+- **判等方式第三式**（P2 是"纯移动 → `ast.dump` 逐字节"，P3 是"注入同义归一后判等"，P4 两者都不适用，因为方法变了形状）：先做**文本级改名**（`\bself\b`→`window`、`self.create_x()`→`build_x(window)`、`def create_x(`→`def build_x(`，注释与字符串原样保留），再和**AST 级同改名**（`RenameSelf` 访问器）的原文做 `ast.dump` 比对，**11 段全部逐字节相同**。这条路能抓出字符串被改坏，因为 `Constant` 节点进 AST；`RenameSelf` 必须重写 `Call` 节点（把 `func` 换成 `Name(build_x)` 并把实参 `window` 追加进去），只重写 `Attribute` 会把注入的实参丢掉、9 段一起判不等（第一轮实测）。脚本 `_scratch_p4_move.py`（提交前删）任何一段判不等就**整批不落盘**，避免"方法已换成委托、方法体却没搬走"这种半截状态。
+- **刻意不做的事：控件不搬家**。`build_control_tab(window)` 造出来的控件仍然挂在主窗口身上（`window.start_btn`、`window.heater_power_spin`…），因为读它们的下游有约 40 处（`_capture_control_settings`、`_restore_device_controls`、`_apply_ui_state`、各槽）。若把控件收进面板对象，这一步就从"移动"变成"改协议"，P2/P3 那种机器判等立刻失效，回归面一下子铺满整个界面层。主窗口只留一行委托（`def create_control_tab(self): return build_control_tab(self)`），**必须保持可 `patch.object`**——`test_gui_worker_settings.py:242/244` 就是在 patch 这些方法名，委托写成别名赋值会把测试静默变成假绿。
+- 面板模块**不得反向 import 主模块**（否则 import 环）。`SUBSTANCE_PHASE_TABS` 跟着 `substance_dock.py` 走，主文件反过来 import 回来；`ChemistryVisualizationWidget` 在主文件继续 re-export（`test_gui_worker_settings.py` 按 `gui.ChemistryVisualizationWidget` 取它），`MolaritySpinBox` 没有外部使用者就不留名字。清掉 35 条搬走之后失效的 import。
+- 守卫测试两条：P2 那条改成对着 `gui.panels.right_panel` 判等（`right_panel.QOpenGLWrapper is opengl_widget.QOpenGLWrapper`）并把行数阈值从 5400 收紧到 **2100**；新增 `test_panel_builders_live_in_their_own_modules_and_main_only_delegates`，钉"每个 builder 只在自己的模块里定义一次 + 主窗口的委托方法体必须是一条 `return`（先滤掉 docstring 再数语句）+ 面板源码里不得再出现 `def create_xxx` + 面板模块不得 import 主模块（AST 级扫描，不是子串匹配）"。三条都做了反向验证：面板反向 import、委托里多塞一条语句、面板里留一份同名副本，各自确定性 FAILED（前两轮守卫自己先假绿过：一次是子串命中了 docstring，一次是把 docstring 数成一条语句）。
+- 副作用记账：`gui/panels/right_panel.py` 自带 `logger = logging.getLogger(__name__)`，占位面板那几行日志前缀从 `coupled_chemistry_physics_gui` 变成 `gui.panels.right_panel`。
+- **顺手修掉一个门禁缺陷**（不属于拆分，但挡了路）：`scripts/verify.py::_run` 用 `text=True` 却没给 `encoding`，这台 GBK 机器上 pytest 输出里的非 GBK 字节让 reader 线程抛 `UnicodeDecodeError`，stdout 变 `None`，该步**永远 FAIL**——实测连"403 passed"那次也被判 FAIL。补 `encoding="utf-8", errors="replace"` 后门禁才第一次报出真实的 ALL PASS。这条对任何在本机跑子进程脚本的人通用。
+- **§8.6 那条"顺手收 AutoConnection 残留"没做**：这些信号与界面的 `connect` 全在 `setup_simulation_thread` 里，而 P4 按 §8.1 的边界只搬"造控件"、主窗口保留"装配 + 槽"，连接表一行都没动，所以既没有被搬动也没有强制它改的机会。它仍是记账中的残留，改法（结果/完成类信号显式 `QueuedConnection`）留给下一刀，判据照 §3.3 的负例写法。
+- 结果：主文件 **1938 行**；全量 `pytest` **403 passed, 2 warnings, 22 subtests passed**（比 P3 时多 2 条 = 新增/改写的守卫）、`scripts/verify.py` **ALL PASS**（含 60 帧真 CUDA + 真 PhreeqcRM 冒烟：`frame=60 n_particles=27 化学步 5 次 chem_time=0.095 s`）。
+- **一次偶发要记账**：`test_reset_acceptance.py` 的 `worker.heater_power_w` 断言在全量跑下挂过一次。A/B 证据：P4 前的树 401 passed 0 挂；P4 后整机验收单跑首挂、随后 3 次全绿；P4 全量连跑两次都是 403 passed / exit 0。再用桩化 headless 探针证明下发链本身正确（重置发出 `[(1234.0, 1.0, False), (300.0, 1.0, False), (300.0, 1.0, False)]`，镜像回 300.0，控件 300.0）。结论是**加载下的事件投递时序抖动、P4 之前就存在**，不是拆出来的回归；别把它当新 bug 追。
+- **和路线图的差距要明说**：§9 第 5 周的出口标准写的是"主文件 ≤1700 行"，实际 **1938 行**。差额全在 §8.1 表里标注"留在主窗口"的那部分——装配、槽、`UiState`、信号表、`_capture/_restore` 成套读写。要继续减行得先决定"槽是否也跟着面板走"，那是协议改动，不在 P4 的"纯移动"许可范围内。
+
 ### 8.6 工作量与收益
 
 | 阶段 | 人日 |

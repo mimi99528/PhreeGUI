@@ -16,8 +16,6 @@ Features:
 
 import sys
 import os
-import time
-import json
 import logging
 import math
 import traceback
@@ -25,10 +23,9 @@ from enum import Enum, auto
 from typing import Dict, List, Optional, Tuple
 from dataclasses import dataclass, field
 import numpy as np
-import combustion
 import fire
 import substances
-from thermal_model import CHEM_MAX_TEMPERATURE_C, MAX_TEMPERATURE_C
+from thermal_model import MAX_TEMPERATURE_C
 
 # 物质库回填器：docs/substance_library.yaml 是物质库的真相源，启动时覆盖进
 # substances / phase_transitions / combustion 三个模块的字典（见 main()）。
@@ -66,16 +63,20 @@ _force_utf8_streams()
 
 # Qt相关导入
 from PySide6.QtWidgets import (
-    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-    QPushButton, QSlider, QLabel, QCheckBox, QComboBox, QGroupBox,
-    QTextEdit, QSplitter, QFrame, QTabWidget, QGridLayout, QLineEdit,
-    QDoubleSpinBox, QSpinBox, QProgressBar, QFileDialog, QMessageBox,
-    QDockWidget, QScrollArea, QListWidget, QListWidgetItem,
-    QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView
+    QApplication,
+    QMainWindow,
+    QWidget,
+    QVBoxLayout,
+    QLabel,
+    QCheckBox,
+    QComboBox,
+    QGroupBox,
+    QSplitter,
+    QDoubleSpinBox,
+    QMessageBox,
+    QTableWidgetItem,
 )
-from PySide6.QtCore import (
-    Qt, QTimer, Signal, Slot, QObject, QThread, QRect, QSignalBlocker)
-from PySide6.QtGui import QFont, QColor, QPainter, QPen, QBrush, QImage
+from PySide6.QtCore import Qt, QTimer, Signal, Slot, QThread, QSignalBlocker
 # QOpenGLWidget 不再在这里导入：3D 控件本体已经搬到 gui/opengl_widget.py。
 
 # 项目内部模块的可选择导入集中在 gui/deps.py（网格系统 / 耦合层 / 容器预设 /
@@ -84,11 +85,28 @@ from gui.simulation_worker import SimulationWorker
 # 只列主窗口自己用得上的那些；worker 用的那批由 gui.simulation_worker 直接问
 # gui.deps 要，不经过这里。
 from gui.deps import (
-    CONFIG, CHEM_STEP_RATIO, CoupledSimulation, DEFAULT_CHEM_DT,
-    FLUID_TYPE_NAMES, MODULAR_MESH_AVAILABLE, QOpenGLWrapper,
-    VESSEL_PRESETS, WATER_COMPOSITIONS, OpenGLRenderer, create_mesh_system,
-    liquid_molarity_bounds, selected_output_species,
+    CONFIG,
+    CHEM_STEP_RATIO,
+    DEFAULT_CHEM_DT,
+    FLUID_TYPE_NAMES,
+    MODULAR_MESH_AVAILABLE,
+    liquid_molarity_bounds,
+    selected_output_species,
 )
+
+# 面板与控件本体（P4 拆出）。这些 build_* 只造控件、不拥有状态：控件照样挂在
+# 主窗口身上，所以主窗口里的槽、`_capture_control_settings`、
+# `_restore_device_controls`、`_apply_ui_state` 全都按原名字读写它们。
+from gui.panels.chemistry_tab import build_chemistry_tab
+from gui.panels.control_tab import build_control_tab
+from gui.panels.left_panel import build_left_panel, build_scenario_tab
+from gui.panels.monitoring_tab import build_monitoring_tab
+from gui.panels.right_panel import build_placeholder_panel, build_right_panel
+from gui.panels.substance_dock import (
+    SUBSTANCE_PHASE_TABS, build_concentration_group, build_substance_dock)
+# test_gui_worker_settings.py 按 `gui.ChemistryVisualizationWidget` 取这个类，
+# 主文件继续 re-export；MolaritySpinBox 没有外部使用者，就不在这里留名字。
+from gui.widgets.concentration_viz import ChemistryVisualizationWidget  # noqa: F401
 
 # 配置日志：默认 INFO；诊断时用 PHREEGUI_LOG_LEVEL=DEBUG 启动
 logging.basicConfig(
@@ -97,12 +115,6 @@ logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger(__name__)
 
-# 物质库的标签页顺序（固体/液体/气体 + 工具）。索引即 QTabWidget 的页号，
-# 三处用到（建页、切页、按 key 反查页），必须共用同一个元组，否则加了
-# "工具"页之后切页会选错列表。
-SUBSTANCE_PHASE_TABS = (
-    substances.PHASE_SOLID, substances.PHASE_LIQUID,
-    substances.PHASE_GAS, substances.PHASE_TOOL)
 
 @dataclass
 class ChemicalScenario:
@@ -120,198 +132,8 @@ class ChemicalScenario:
     default_fluid_type: int = 1
     field_kind: str = "solute"
 
-class ChemistryVisualizationWidget(QWidget):
-    """化学浓度可视化组件"""
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setMinimumSize(400, 300)
-        self.concentration_data = np.zeros((50, 50))  # 50x50网格用于显示
-        self.colorbar_width = 30
-        self.colorbar_height = 200
-        self._image = None          # 预渲染的热力图
-        self._image_rgb = None      # 保持 QImage 底层缓冲有效
-        self._colorbar_img = None   # 预渲染的色条
-        self._min_val = 0.0
-        self._max_val = 0.0
-        # 标题里的指标名：场景决定看「溶质浓度 / pH / 溶解态铁 …」，
-        # 不能让三个场景都用同一句「化学场分布」，否则看不出区别。
-        self._field_label = "化学场"
-        # (下限, 上限)：两者都为 None 时按数据自动量程；温度场用固定量程。
-        self._value_range = (None, None)
-
-    _LUT = None  # 256 级颜色查找表（首次使用时构建）
-
-    @classmethod
-    def _colormap(cls, normalized: np.ndarray) -> np.ndarray:
-        """蓝->绿->红渐变，返回 (..., 3) uint8。
-
-        原来每个像素都要算 6 次浮点运算+3 个临时数组，50x50 时耗时约 0.23 ms，
-        数据形状被 pad 到 1000x50 时涨到 1.3 ms。改为 256 级 LUT 查表后
-        只做一次量化+索引，耗时与像素数近乎线性但常数小一个量级。"""
-        if cls._LUT is None:
-            n = np.linspace(0.0, 1.0, 256, dtype=np.float32)
-            low = n < 0.5
-            r = np.where(low, 510.0 * n, 255.0 * (2.0 * n - 0.5))
-            g = np.where(low, 510.0 * n, 255.0 * (2.0 - 2.0 * n))
-            b = np.where(low, 255.0 * (1.0 - 2.0 * n), 0.0)
-            cls._LUT = np.clip(np.stack([r, g, b], axis=-1), 0.0, 255.0).astype(np.uint8)
-
-        idx = np.clip(normalized * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
-        return cls._LUT[idx]
-
-    def paintEvent(self, event):
-        """绘制化学浓度热力图（只 drawImage，不再逐格画矩形）"""
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.SmoothPixmapTransform)
-
-        if self._image is None:
-            painter.setPen(QPen(QColor(150, 150, 150)))
-            painter.setFont(QFont("Arial", 12))
-            painter.drawText(self.rect(), Qt.AlignCenter, "等待仿真数据...")
-            return
-
-        margin = 20
-        # 右边要留出"色条本体 + 读数文字"的位置，否则色条被切掉一条、
-        # 读数（温度场尤其要看数）整段画到控件外面看不见。
-        right_room = self.colorbar_width + 46
-        width = self.width() - right_room - 2 * margin
-        height = self.height() - 40
-
-        painter.drawImage(QRect(margin, margin, max(1, width), max(1, height)),
-                          self._image)
-        self.draw_colorbar(painter, margin + width + 10, margin,
-                           self._min_val, self._max_val)
-
-        painter.setPen(QPen(QColor(255, 255, 255)))
-        title_font = QFont(self.font())
-        title_font.setPointSize(10)
-        title_font.setBold(True)
-        painter.setFont(title_font)
-        painter.drawText(margin, 15, f"{self._field_label}（X–Z 平面）")
-        painter.setFont(QFont("Arial", 8))
-        painter.setPen(QPen(QColor(180, 180, 180)))
-        painter.drawText(margin, margin + height + 14, "X →")
-        painter.drawText(margin + width - 24, margin + height + 14, "Z ↓")
-
-    def draw_colorbar(self, painter, x, y, min_val, max_val):
-        """绘制色条（渐变图只生成一次）"""
-        bar_width = self.colorbar_width
-        bar_height = self.colorbar_height
-
-        if self._colorbar_img is None:
-            # 顶部 = 最大值，底部 = 最小值
-            norm = np.linspace(1.0, 0.0, 100, dtype=np.float64).reshape(100, 1)
-            rgb = self._colormap(norm)  # (100, 1, 3)
-            self._colorbar_img = QImage(np.ascontiguousarray(rgb).data, 1, 100, 3,
-                                        QImage.Format_RGB888).copy()
-
-        painter.drawImage(QRect(int(x), int(y), int(bar_width), int(bar_height)),
-                          self._colorbar_img)
-
-        painter.setPen(QPen(QColor(255, 255, 255)))
-        painter.setFont(QFont("Arial", 8))
-        painter.drawText(int(x + bar_width + 5), int(y + 10), f"{max_val:.2f}")
-        painter.drawText(int(x + bar_width + 5), int(y + bar_height - 5), f"{min_val:.2f}")
-
-    def clear(self):
-        """清空热力图（重置仿真时用）"""
-        self.concentration_data = np.zeros((50, 50))
-        self._image = None
-        self._image_rgb = None
-        self.update()
-
-    def set_field_label(self, name: str, value_range=None):
-        """设置分布图标题里的指标名与色条量程（场景/指标切换时由主窗口调用）。
-
-        value_range=(下限, 上限) 表示按固定量程上色（温度场要用环境温度→
-        硬钳上限，不能让自动量程把 25 °C 附近的噪声显示成整幅蓝→红）；
-        传 None 表示回到按数据自动量程。
-        """
-        name = (name or "").strip()
-        if value_range is None:
-            range_key = (None, None)
-        else:
-            range_key = (float(value_range[0]), float(value_range[1]))
-        if range_key == self._value_range and (not name or name == self._field_label):
-            return
-        if name:
-            self._field_label = name
-        self._value_range = range_key
-        self.update()
-
-    # 无数据单元（NaN）用中性灰，和「蓝→绿→红」色带明显区分
-    _NO_DATA_RGB = np.array([58, 62, 72], dtype=np.uint8)
-
-    def update_concentration_data(self, data: np.ndarray):
-        """更新浓度数据（重采样成显示网格 + 预渲染成 QImage）。
-
-        输入是 get_2d_field() 的 (n_dim, n_dim) 空间场（行 = z、列 = x），
-        也可能是旧的一维数组（沿最后兼容）。含 NaN 的单元是「该竖直柱
-        本步没有化学数据」，画成中性灰，不再因为一个 NaN 就整帧丢弃。
-        """
-        if data is None or data.size == 0:
-            return
-
-        arr = np.asarray(data, dtype=np.float64)
-        if arr.ndim == 1:
-            arr = arr.reshape(-1, 1)
-        elif arr.ndim > 2:
-            arr = arr.reshape(arr.shape[0], -1)
-
-        rows, cols = self.concentration_data.shape
-
-        # 抽稀/复制到显示网格。10x10 的化学场会被平滑放大，视觉上就是
-        # 连续场；不要在源数据上做 stride 抽样后再 pad（会把真实分布打乱）。
-        src_r, src_c = arr.shape
-        row_idx = np.clip((np.arange(rows) * src_r / rows).astype(np.int64), 0, src_r - 1)
-        col_idx = np.clip((np.arange(cols) * src_c / cols).astype(np.int64), 0, src_c - 1)
-        sampled = arr[np.ix_(row_idx, col_idx)]
-
-        self.concentration_data = sampled
-        finite = np.isfinite(sampled)
-        fixed_lo, fixed_hi = self._value_range
-        if fixed_lo is not None and fixed_hi > fixed_lo:
-            # 固定量程：色条读数与颜色都按它来，超出上限照样画最深色
-            vmin, vmax = fixed_lo, fixed_hi
-        elif np.any(finite):
-            vmin = float(np.min(sampled[finite]))
-            vmax = float(np.max(sampled[finite]))
-        else:
-            vmin = vmax = 0.0
-        self._min_val, self._max_val = vmin, vmax
-
-        if vmax > vmin + 1e-12:
-            normalized = (sampled - vmin) / (vmax - vmin)
-        else:
-            normalized = np.where(finite, 0.5, np.nan)
-        normalized = np.nan_to_num(normalized, nan=0.0, posinf=1.0, neginf=0.0)
-
-        if (self._image is None or self._image_rgb is None
-                or self._image_rgb.shape != sampled.shape + (3,)):
-            # QImage 直接包住这块常驻缓冲，之后只改内容不重建对象，
-            # 避免每帧 ascontiguousarray + QImage.copy() 两次额外分配。
-            self._image_rgb = np.zeros(sampled.shape + (3,), dtype=np.uint8)
-            h, w = sampled.shape
-            self._image = QImage(self._image_rgb.data, w, h, w * 3,
-                                 QImage.Format_RGB888)
-
-        rgb = self._colormap(normalized)
-        rgb[~finite] = self._NO_DATA_RGB
-        self._image_rgb[...] = rgb
-        self.update()
 
 
-class MolaritySpinBox(QDoubleSpinBox):
-    """浓度输入框：按 8 位小数校验（能输入 1e-8 级的稀溶液），显示时去掉尾随零。
-
-    只显示纯小数、不用科学计数法——QDoubleValidator 走 StandardNotation，
-    "1e-8" 这种文本会被判为 Invalid，键盘上下步进就失效了。
-    """
-
-    def textFromValue(self, value: float) -> str:  # noqa: N802 (Qt 命名)
-        text = f"{float(value):.8f}".rstrip("0").rstrip(".")
-        return text if text else "0"
 
 
 class UiState(Enum):
@@ -623,136 +445,8 @@ class CoupledSimulationMainWindow(QMainWindow):
             self.on_scenario_changed(combo.currentText())
     
     def create_substance_dock(self):
-        """创建按形态分组的高中常见物质库。"""
-        dock = QDockWidget("物质库（点击选择，再点烧杯投放）", self)
-        dock.setObjectName("substance_library_dock")
-        dock.setAllowedAreas(Qt.LeftDockWidgetArea | Qt.RightDockWidgetArea)
-        dock.setMinimumWidth(340)
-
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        inner = QWidget()
-        layout = QVBoxLayout(inner)
-        layout.setContentsMargins(8, 8, 8, 8)
-        layout.setSpacing(6)
-
-        hint = QLabel("先在下方选择物质并设定数量，再到 3D 烧杯内左键单击投放；"
-                      "右键拖拽旋转，滚轮缩放。")
-        hint.setWordWrap(True)
-        hint.setStyleSheet("color:#bdbdbd; font-size:10px;")
-        layout.addWidget(hint)
-
-        self.substance_tabs = QTabWidget()
-        self._substance_lists = {}
-        for phase in SUBSTANCE_PHASE_TABS:
-            list_widget = QListWidget()
-            list_widget.setSelectionMode(QListWidget.SingleSelection)
-            list_widget.setMinimumHeight(190)
-            for substance in substances.substances_by_phase(phase):
-                item = QListWidgetItem(
-                    f"{substance.name}  {substance.formula}")
-                item.setData(Qt.UserRole, substance.key)
-                capability = substances.CAPABILITY_LABELS[substance.capability]
-                detail = f"{capability}"
-                if substance.note:
-                    detail += f"\n{substance.note}"
-                if not substance.is_placeable:
-                    detail += f"\n禁用原因：{substance.unsupported_reason}"
-                    item.setFlags(item.flags() & ~Qt.ItemIsEnabled)
-                item.setToolTip(detail)
-                list_widget.addItem(item)
-            list_widget.currentItemChanged.connect(self._on_substance_selected)
-            self._substance_lists[phase] = list_widget
-            self.substance_tabs.addTab(
-                list_widget, substances.PHASE_NAMES[phase])
-        self.substance_tabs.currentChanged.connect(self._on_substance_tab_changed)
-        layout.addWidget(self.substance_tabs)
-
-        self.substance_name_label = QLabel("水  H₂O")
-        self.substance_name_label.setStyleSheet(
-            "color:#4fc3f7; font-size:13px; font-weight:bold;")
-        self.substance_name_label.setWordWrap(True)
-        layout.addWidget(self.substance_name_label)
-        self.substance_capability_label = QLabel()
-        self.substance_capability_label.setWordWrap(True)
-        self.substance_capability_label.setStyleSheet(
-            "color:#dddddd; font-size:10px;")
-        layout.addWidget(self.substance_capability_label)
-
-        quantity_group = QGroupBox("每次投放数量")
-        quantity_layout = QVBoxLayout(quantity_group)
-        grams_row = QHBoxLayout()
-        grams_row.addWidget(QLabel("质量"))
-        self.substance_grams_spin = QDoubleSpinBox()
-        self.substance_grams_spin.setRange(1.0e-6, 1.0e6)
-        self.substance_grams_spin.setDecimals(6)
-        self.substance_grams_spin.setSuffix(" g")
-        self.substance_grams_spin.setValue(1.0)
-        self.substance_grams_spin.valueChanged.connect(self._on_grams_changed)
-        grams_row.addWidget(self.substance_grams_spin, 1)
-        quantity_layout.addLayout(grams_row)
-
-        moles_row = QHBoxLayout()
-        moles_row.addWidget(QLabel("物质的量"))
-        self.substance_moles_spin = QDoubleSpinBox()
-        self.substance_moles_spin.setRange(1.0e-12, 1.0e6)
-        self.substance_moles_spin.setDecimals(12)
-        self.substance_moles_spin.setSuffix(" mol")
-        self.substance_moles_spin.valueChanged.connect(self._on_moles_changed)
-        moles_row.addWidget(self.substance_moles_spin, 1)
-        quantity_layout.addLayout(moles_row)
-
-        grain_row = QHBoxLayout()
-        grain_row.addWidget(QLabel("反应晶粒半径"))
-        self.grain_radius_spin = QDoubleSpinBox()
-        self.grain_radius_spin.setRange(0.0, self.GRAIN_RADIUS_MAX_MM)
-        self.grain_radius_spin.setDecimals(3)
-        self.grain_radius_spin.setSingleStep(0.05)
-        self.grain_radius_spin.setSuffix(" mm")
-        self.grain_radius_spin.setSpecialValueText("自动（每静止颗粒算 1 颗晶粒）")
-        self.grain_radius_spin.setValue(0.0)
-        self.grain_radius_spin.setToolTip(
-            "把这次投放的固体质量拆成多大的一颗颗反应晶粒。\n"
-            "溶解速率 ∝ 晶粒总表面积，所以半径越小溶得越快：0.1 mm 相当于细粉，\n"
-            "5 mm 相当于块状。0（自动）= 每个可见的静止颗粒算一颗晶粒。\n"
-            "3D 里固体颗粒的显示大小也会跟着这个半径缩放；\n"
-            "物理静止边界粒子尺寸仍由 SPH 间距决定（改了会让水穿模）。\n"
-            "之前投放的固体也会立即按新半径重画。")
-        self.grain_radius_spin.valueChanged.connect(self.on_grain_radius_changed)
-        grain_row.addWidget(self.grain_radius_spin, 1)
-        quantity_layout.addLayout(grain_row)
-
-        preset_row = QHBoxLayout()
-        for grams in (0.1, 1.0, 5.0):
-            button = QPushButton(f"{grams:g} g")
-            button.clicked.connect(
-                lambda _checked=False, value=grams:
-                self.substance_grams_spin.setValue(value))
-            preset_row.addWidget(button)
-        quantity_layout.addLayout(preset_row)
-        layout.addWidget(quantity_group)
-        # 液体浓度控件跟着物质库留在右栏，3D 视口保持全高。
-        layout.addWidget(self.create_concentration_group())
-
-        model_note = QLabel(
-            "模型说明：固体按平衡相反应，视觉上为静止边界粒子；"
-            "溶解后显示会缩小/消失，但静态物理边界仍保留。"
-            "气体库存由 PHREEQC 计算，气泡按 25℃、1 atm 理想气体估算，"
-            "上升动画不拖动化学网格。标为“近似/换算/不支持”的物质已明确标注。")
-        model_note.setWordWrap(True)
-        model_note.setStyleSheet("color:#9e9e9e; font-size:9px;")
-        layout.addWidget(model_note)
-        layout.addStretch(1)
-
-        scroll.setWidget(inner)
-        dock.setWidget(scroll)
-        self.addDockWidget(Qt.RightDockWidgetArea, dock)
-        self.substance_dock = dock
-        self.selected_substance_key = "water"
-        self._selected_substance = substances.substance_by_key("water")
-        self._quantity_updating = False
-        self._select_substance_by_key("water")
-        return dock
+        """物质库停靠面板：本体在 gui/panels/substance_dock.build_substance_dock。"""
+        return build_substance_dock(self)
 
     def _on_substance_tab_changed(self, index: int):
         phase = SUBSTANCE_PHASE_TABS[index]
@@ -851,497 +545,20 @@ class CoupledSimulationMainWindow(QMainWindow):
                 substance.key, float(self.substance_moles_spin.value()))
 
     def create_left_panel(self) -> QWidget:
-        """创建左侧面板"""
-        panel = QFrame()
-        panel.setMinimumWidth(500)
-        panel.setStyleSheet("""
-            QFrame {
-                background-color: #2b2b2b;
-                border: 1px solid #444444;
-            }
-            QLabel {
-                color: white;
-                font-size: 11px;
-            }
-            QPushButton {
-                background-color: #4a4a4a;
-                color: white;
-                border: 1px solid #666666;
-                padding: 8px;
-                font-size: 11px;
-                min-width: 100px;
-            }
-            QPushButton:hover {
-                background-color: #5a5a5a;
-            }
-            QPushButton:pressed {
-                background-color: #3a3a3a;
-            }
-            QComboBox {
-                background-color: #4a4a4a;
-                color: white;
-                border: 1px solid #666666;
-                padding: 5px;
-            }
-            QGroupBox {
-                color: #4fc3f7;
-                font-weight: bold;
-                border: 1px solid #555555;
-                margin-top: 1ex;
-                padding-top: 10px;
-            }
-            QGroupBox::title {
-                subcontrol-origin: margin;
-                left: 10px;
-                padding: 0 5px 0 5px;
-            }
-        """)
-        
-        layout = QVBoxLayout(panel)
-        layout.setContentsMargins(10, 10, 10, 10)
-        layout.setSpacing(10)
-        
-        # 标题
-        title = QLabel("化学-物理耦合仿真控制台")
-        title.setStyleSheet("color: #4fc3f7; font-size: 16px; font-weight: bold;")
-        title.setAlignment(Qt.AlignCenter)
-        layout.addWidget(title)
-        
-        # 标签页控件
-        tab_widget = QTabWidget()
-        
-        # 仿真控制标签页
-        control_tab = self.create_control_tab()
-        tab_widget.addTab(control_tab, "仿真控制")
-        
-        # 场景设置标签页
-        scenario_tab = self.create_scenario_tab()
-        tab_widget.addTab(scenario_tab, "场景设置")
-        
-        # 化学参数标签页
-        chemistry_tab = self.create_chemistry_tab()
-        tab_widget.addTab(chemistry_tab, "化学参数")
-        
-        # 监控数据标签页
-        monitoring_tab = self.create_monitoring_tab()
-        tab_widget.addTab(monitoring_tab, "实时监控")
-        
-        layout.addWidget(tab_widget)
-        return panel
+        """左侧面板：本体在 gui/panels/left_panel.build_left_panel。"""
+        return build_left_panel(self)
     
     def create_control_tab(self) -> QWidget:
-        """创建仿真控制标签页"""
-        widget = QWidget()
-        layout = QVBoxLayout(widget)
-        layout.setSpacing(15)
-        
-        # 控制按钮组
-        button_group = QGroupBox("仿真控制")
-        button_layout = QHBoxLayout()
-        
-        self.start_btn = QPushButton("开始仿真")
-        self.start_btn.clicked.connect(self.start_simulation)
-
-        self.pause_btn = QPushButton("暂停")
-        self.pause_btn.clicked.connect(self.toggle_pause)
-
-        self.reset_btn = QPushButton("重置")
-        self.reset_btn.clicked.connect(self.reset_simulation)
-
-        self.stop_btn = QPushButton("停止")
-        self.stop_btn.clicked.connect(self.stop_simulation)
-
-        # 此刻 ui_state 还是 NOT_READY：化学/物理仍在初始化，四个按钮全灭。
-        # 允许开始要等 on_simulation_initialized(True) 把状态切到 EMPTY。
-        self._apply_ui_state()
-        
-        button_layout.addWidget(self.start_btn)
-        button_layout.addWidget(self.pause_btn)
-        button_layout.addWidget(self.reset_btn)
-        button_layout.addWidget(self.stop_btn)
-        button_group.setLayout(button_layout)
-        layout.addWidget(button_group)
-        
-        # 速度控制
-        speed_group = QGroupBox("仿真速度")
-        speed_layout = QVBoxLayout()
-        
-        speed_layout.addWidget(QLabel("播放速度倍数:"))
-        self.speed_slider = QSlider(Qt.Horizontal)
-        # 值 ÷ 10 = 播放倍数：1 → 0.1x（最左），10 → 1.0x，30 → 3.0x。
-        # 单步/翻页都设成 1 格 = 0.1x，否则默认 pageStep=10 时，
-        # 点滑槽或按 PageUp/PageDown 只会跳到 1.0x/2.0x，永远落不到 0.1x。
-        self.speed_slider.setRange(1, 30)
-        self.speed_slider.setSingleStep(1)
-        self.speed_slider.setPageStep(1)
-        self.speed_slider.setTickPosition(QSlider.TicksBelow)
-        self.speed_slider.setTickInterval(5)
-        self.speed_slider.setValue(10)  # 1.0x default
-        self.speed_slider.setToolTip("0.1x（最左）～ 3.0x（最右），每格 0.1x")
-        self.speed_slider.valueChanged.connect(self.update_speed)
-        speed_layout.addWidget(self.speed_slider)
-        
-        self.speed_label = QLabel("1.0x")
-        self.speed_label.setAlignment(Qt.AlignCenter)
-        speed_layout.addWidget(self.speed_label)
-        speed_group.setLayout(speed_layout)
-        layout.addWidget(speed_group)
-
-        # 温度与容器
-        thermal_group = QGroupBox("温度与容器")
-        thermal_layout = QGridLayout()
-
-        self.heater_check = QCheckBox("底部加热器")
-        self.heater_check.setChecked(self._heater_enabled)
-        self.heater_check.setToolTip(
-            "在烧杯底部居中区域按指定功率加热；温度上限 "
-            f"{MAX_TEMPERATURE_C:.0f}°C（化学平衡仍按 PHREEQC 可信的 "
-            f"{CHEM_MAX_TEMPERATURE_C:.0f}°C 计算）。\n"
-            "加热会同时影响化学反应速率与沸腾/蒸发。")
-        thermal_layout.addWidget(self.heater_check, 0, 0)
-
-        self.heater_power_spin = QDoubleSpinBox()
-        self.heater_power_spin.setRange(0.0, 5000.0)
-        self.heater_power_spin.setDecimals(0)
-        self.heater_power_spin.setSingleStep(50.0)
-        self.heater_power_spin.setValue(self._heater_power_w)
-        self.heater_power_spin.setSuffix(" W")
-        self.heater_power_spin.setToolTip("加热功率；0 W 等同于关闭。")
-        thermal_layout.addWidget(self.heater_power_spin, 0, 1)
-
-        thermal_layout.addWidget(QLabel("加热区域:"), 1, 0)
-        self.heater_region_combo = QComboBox()
-        for frac, text in ((1.0, "100%（全底）"), (0.75, "75%"),
-                           (0.5, "50%"), (0.25, "25%")):
-            self.heater_region_combo.addItem(text, frac)
-        self.heater_region_combo.setCurrentIndex(0)
-        self.heater_region_combo.setToolTip("按底面积占比居中选择加热区域。")
-        thermal_layout.addWidget(self.heater_region_combo, 1, 1)
-
-        self.vessel_closed_check = QCheckBox("密封容器")
-        self.vessel_closed_check.setChecked(self._vessel_mode == "closed")
-        self.vessel_closed_check.setToolTip(
-            "打开：气体直接逸出，压力恒为环境压力。\n"
-            "密封：气体留在顶空，压力按 0D 理想气体累积；超过耐压极限会碎裂。")
-        thermal_layout.addWidget(self.vessel_closed_check, 2, 0)
-
-        self.vessel_preset_combo = QComboBox()
-        for key, preset in VESSEL_PRESETS.items():
-            self.vessel_preset_combo.addItem(
-                f"{preset.label}（{preset.pressure_limit_bar:g} bar）", key)
-        self.vessel_preset_combo.setCurrentIndex(0)
-        self.vessel_preset_combo.setEnabled(self._vessel_mode == "closed")
-        self.vessel_preset_combo.setToolTip("密封容器的耐压极限与顶空体积预设。")
-        thermal_layout.addWidget(self.vessel_preset_combo, 2, 1)
-        # 初始值设完再连信号，避免构造期触发依赖其他控件的槽。
-        self.heater_check.toggled.connect(self.on_heater_changed)
-        self.heater_power_spin.valueChanged.connect(self.on_heater_changed)
-        self.heater_region_combo.currentIndexChanged.connect(
-            self.on_heater_changed)
-        self.vessel_closed_check.toggled.connect(self.on_vessel_changed)
-        self.vessel_preset_combo.currentIndexChanged.connect(
-            self.on_vessel_changed)
-
-        thermal_group.setLayout(thermal_layout)
-        layout.addWidget(thermal_group)
-
-        # 燃烧 / 热解
-        combustion_group = QGroupBox("燃烧 / 热解")
-        combustion_layout = QGridLayout()
-
-        self.combustion_check = QCheckBox("启用燃烧与热解")
-        self.combustion_check.setChecked(self._combustion_enabled)
-        self.combustion_check.setToolTip(
-            "到达点火温度才燃烧；无氧时高温热解。\n"
-            "密封容器中燃烧过快（气体份额速率 ≥0.25 s⁻¹ 或升压 ≥1 bar/s）\n"
-            "判定为爆燃，烧杯碎裂、实验失败。")
-        combustion_layout.addWidget(self.combustion_check, 0, 0, 1, 2)
-
-        self.ignition_auto_check = QCheckBox("按燃料自燃点（推荐）")
-        self.ignition_auto_check.setChecked(self._ignition_auto)
-        _autoignition_list = "、".join(
-            f"{spec.name} {spec.ignition_c:g}°C"
-            for spec in combustion.FUELS.values())
-        self.ignition_auto_check.setToolTip(
-            "勾选：每种燃料到达自己的自燃点点火。\n"
-            f"当前登记的燃料：{_autoignition_list}。\n"
-            "取消勾选：启用外部点火线（持续存在的火花/明火），\n"
-            "可以点燃自燃点以下的燃料，但不能阻止燃料在自燃点自己烧起来。")
-        combustion_layout.addWidget(self.ignition_auto_check, 1, 0, 1, 2)
-
-        combustion_layout.addWidget(QLabel("外部点火线:"), 2, 0)
-        self.ignition_threshold_spin = QDoubleSpinBox()
-        self.ignition_threshold_spin.setRange(25.0, 1000.0)
-        self.ignition_threshold_spin.setDecimals(0)
-        self.ignition_threshold_spin.setSingleStep(10.0)
-        self.ignition_threshold_spin.setValue(self._ignition_threshold_c)
-        self.ignition_threshold_spin.setSuffix(" °C")
-        self.ignition_threshold_spin.setToolTip(
-            "外部点火线：实际点火温度 = min(该值, 燃料自燃点)。\n"
-            "只在取消\"按燃料自燃点\"后生效。")
-        self.ignition_threshold_spin.setEnabled(
-            self._combustion_enabled and not self._ignition_auto)
-        combustion_layout.addWidget(self.ignition_threshold_spin, 2, 1)
-        self.combustion_check.toggled.connect(self.on_combustion_changed)
-        self.ignition_auto_check.toggled.connect(self.on_combustion_changed)
-        self.ignition_threshold_spin.valueChanged.connect(
-            self.on_combustion_changed)
-
-        combustion_group.setLayout(combustion_layout)
-        layout.addWidget(combustion_group)
-
-        # 火焰蔓延（火头层）
-        fire_group = QGroupBox("火焰蔓延")
-        fire_layout = QGridLayout()
-
-        self.fire_check = QCheckBox("启用火焰蔓延")
-        self.fire_check.setChecked(self._fire_enabled)
-        self.fire_check.setToolTip(
-            "温度场被限制在 300 °C 以内，而燃料自燃点在 232–651 °C：\n"
-            "光靠加热永远点不着下一颗，所以"
-            "「火烧到哪里」是一份独立状态。\n"
-            "火花点火后，火头按下面的延烧速度把邻居点亮，\n"
-            "烧到的单元里的燃料无视温度直接烧（点燃 ≠ 自燃）。\n"
-            "邻域升温由燃烧放热经温度场传导，不额外造热度。")
-        fire_layout.addWidget(self.fire_check, 0, 0, 1, 2)
-
-        fire_layout.addWidget(QLabel("延烧速度:"), 1, 0)
-        self.fire_spread_spin = QDoubleSpinBox()
-        self.fire_spread_spin.setRange(0.0, 500.0)
-        self.fire_spread_spin.setDecimals(1)
-        self.fire_spread_spin.setSingleStep(5.0)
-        self.fire_spread_spin.setValue(self._fire_spread_mm_s)
-        self.fire_spread_spin.setSuffix(" mm/s")
-        self.fire_spread_spin.setToolTip(
-            "火焰前沿在燃料表面推进的速度。\n"
-            "第 k 颗邻居的着火时间 ≈ 距离 / 该速度（0 = 只灭不蔓延）。\n"
-            "实测：2 mm 间距、20 mm/s → 0.1 s 跳一颗。")
-        fire_layout.addWidget(self.fire_spread_spin, 1, 1)
-
-        fire_layout.addWidget(QLabel("火焰半径:"), 2, 0)
-        self.fire_reach_spin = QDoubleSpinBox()
-        self.fire_reach_spin.setRange(1.0, 200.0)
-        self.fire_reach_spin.setDecimals(1)
-        self.fire_reach_spin.setSingleStep(2.0)
-        self.fire_reach_spin.setValue(self._fire_reach_mm)
-        self.fire_reach_spin.setSuffix(" mm")
-        self.fire_reach_spin.setToolTip(
-            "火头能够到多远：只有这个半径内的燃料会被预热/点燃。\n"
-            "粒子间距约 2 mm，取 8–20 mm 会连成一片火焰。")
-        fire_layout.addWidget(self.fire_reach_spin, 2, 1)
-
-        fire_layout.addWidget(QLabel("火花半径:"), 3, 0)
-        self.fire_spark_spin = QDoubleSpinBox()
-        self.fire_spark_spin.setRange(1.0, 300.0)
-        self.fire_spark_spin.setDecimals(1)
-        self.fire_spark_spin.setSingleStep(5.0)
-        self.fire_spark_spin.setValue(self._fire_spark_mm)
-        self.fire_spark_spin.setSuffix(" mm")
-        self.fire_spark_spin.setToolTip(
-            "一次火花（明火）当场点着的范围。\n"
-            "之后的蔓延距离由延烧速度和火焰半径决定。")
-        fire_layout.addWidget(self.fire_spark_spin, 3, 1)
-
-        fire_hint = QLabel("点火：在物质库「工具」页选中「点火（火花）」，"
-                           "再左键点击 3D 烧杯内任意位置。")
-        fire_hint.setWordWrap(True)
-        fire_hint.setStyleSheet("color:#bdbdbd; font-size:10px;")
-        fire_layout.addWidget(fire_hint, 4, 0, 1, 2)
-
-        self.fire_check.toggled.connect(self.on_fire_changed)
-        self.fire_spread_spin.valueChanged.connect(self.on_fire_changed)
-        self.fire_reach_spin.valueChanged.connect(self.on_fire_changed)
-        self.fire_spark_spin.valueChanged.connect(self.on_fire_changed)
-
-        fire_group.setLayout(fire_layout)
-        layout.addWidget(fire_group)
-
-        # 仿真状态显示
-        status_group = QGroupBox("仿真状态")
-        status_layout = QGridLayout()
-        
-        status_layout.addWidget(QLabel("帧数:"), 0, 0)
-        self.frame_label = QLabel("0")
-        status_layout.addWidget(self.frame_label, 0, 1)
-        
-        status_layout.addWidget(QLabel("粒子数:"), 0, 2)
-        self.particle_label = QLabel("0")
-        status_layout.addWidget(self.particle_label, 0, 3)
-        
-        status_layout.addWidget(QLabel("化学步:"), 1, 0)
-        self.chem_step_label = QLabel("否")
-        status_layout.addWidget(self.chem_step_label, 1, 1)
-        
-        status_layout.addWidget(QLabel("化学时间:"), 1, 2)
-        self.chem_time_label = QLabel("0s")
-        status_layout.addWidget(self.chem_time_label, 1, 3)
-
-        status_layout.addWidget(QLabel("最高温度:"), 2, 0)
-        self.temperature_label = QLabel("25.0 °C")
-        status_layout.addWidget(self.temperature_label, 2, 1)
-
-        status_layout.addWidget(QLabel("容器压力:"), 2, 2)
-        self.pressure_label = QLabel("1.01 bar")
-        status_layout.addWidget(self.pressure_label, 2, 3)
-
-        status_layout.addWidget(QLabel("燃烧放热:"), 3, 0)
-        self.combustion_heat_label = QLabel("0 W")
-        status_layout.addWidget(self.combustion_heat_label, 3, 1)
-
-        status_layout.addWidget(QLabel("容器状态:"), 3, 2)
-        self.vessel_state_label = QLabel("开口")
-        status_layout.addWidget(self.vessel_state_label, 3, 3)
-
-        status_layout.addWidget(QLabel("在烧燃料:"), 4, 0)
-        self.combustion_fuel_label = QLabel("无")
-        self.combustion_fuel_label.setToolTip(
-            "本帧各燃料的消耗速率（含高温热解）。只在确实有燃料被消耗时显示。")
-        status_layout.addWidget(self.combustion_fuel_label, 4, 1, 1, 3)
-
-        status_layout.addWidget(QLabel("相变累计:"), 5, 0)
-        self.phase_transition_label = QLabel("无")
-        self.phase_transition_label.setToolTip(
-            "热分解 / H2O2 催化分解 / 溶解气体析出 / 挥发离开液相的累计摩尔数。")
-        status_layout.addWidget(self.phase_transition_label, 5, 1, 1, 3)
-
-        status_layout.addWidget(QLabel("火焰前沿:"), 6, 0)
-        self.fire_label = QLabel("无火")
-        self.fire_label.setToolTip(
-            "火头层统计：正在燃烧的燃料粒子数与单元数。\n"
-            "粒子按焰色上色（黑体色温 + 燃料本色 + 焰色反应离子）。")
-        status_layout.addWidget(self.fire_label, 6, 1, 1, 3)
-
-        status_layout.addWidget(QLabel("现象:"), 7, 0)
-        self.observation_label = QLabel("无")
-        self.observation_label.setToolTip(
-            "本帧化学层判定发生的可见现象（升华、显色、气-气化合）。\n"
-            "谁发生由化学决定，这里只照抄文案，不参与判断。")
-        status_layout.addWidget(self.observation_label, 7, 1, 1, 3)
-
-        status_group.setLayout(status_layout)
-        layout.addWidget(status_group)
-        
-        layout.addStretch()
-        return widget
+        """仿真控制页签：本体在 gui/panels/control_tab.build_control_tab。"""
+        return build_control_tab(self)
     
     def create_scenario_tab(self) -> QWidget:
-        """创建场景设置标签页"""
-        widget = QWidget()
-        layout = QVBoxLayout(widget)
-        layout.setSpacing(15)
-        
-        # 场景选择
-        scenario_group = QGroupBox("化学反应场景")
-        scenario_layout = QVBoxLayout()
-        
-        self.scenario_combo = QComboBox()
-        for scenario in self.scenarios:
-            self.scenario_combo.addItem(scenario.name)
-        self.scenario_combo.currentTextChanged.connect(self.on_scenario_changed)
-        scenario_layout.addWidget(self.scenario_combo)
-        
-        self.scenario_description = QTextEdit()
-        self.scenario_description.setMaximumHeight(80)
-        self.scenario_description.setReadOnly(True)
-        scenario_layout.addWidget(self.scenario_description)
-        
-        scenario_group.setLayout(scenario_layout)
-        layout.addWidget(scenario_group)
-        
-        # 场景参数设置
-        self.param_group = QGroupBox("场景参数")
-        self.param_layout = QGridLayout()
-        self.param_group.setLayout(self.param_layout)
-        layout.addWidget(self.param_group)
-        
-        # 初始化第一个场景
-        self.on_scenario_changed(self.scenarios[0].name)
-        
-        layout.addStretch()
-        return widget
+        """场景设置页签：本体在 gui/panels/left_panel.build_scenario_tab。"""
+        return build_scenario_tab(self)
     
     def create_chemistry_tab(self) -> QWidget:
-        """创建化学参数标签页"""
-        widget = QWidget()
-        layout = QVBoxLayout(widget)
-        layout.setSpacing(15)
-        
-        # 化学步控制
-        chem_step_group = QGroupBox("化学步设置")
-        chem_step_layout = QGridLayout()
-        
-        chem_step_layout.addWidget(QLabel("化学步频率:"), 0, 0)
-        self.chem_step_ratio = QSpinBox()
-        self.chem_step_ratio.setRange(1, 10)
-        self.chem_step_ratio.setValue(int(self._chem_step_ratio))
-        self.chem_step_ratio.setToolTip("每N帧物理步执行一次化学步")
-        self.chem_step_ratio.valueChanged.connect(
-            self.on_chem_step_ratio_changed)
-        chem_step_layout.addWidget(self.chem_step_ratio, 0, 1)
-        
-        chem_step_layout.addWidget(QLabel("化学时间步长(秒, 手动):"), 1, 0)
-        self.chem_dt_spinbox = QDoubleSpinBox()
-        self.chem_dt_spinbox.setRange(0.001, 86400.0)
-        self.chem_dt_spinbox.setDecimals(3)
-        self.chem_dt_spinbox.setValue(float(self._chem_dt))
-        self.chem_dt_spinbox.setSuffix(" s")
-        self.chem_dt_spinbox.setToolTip(
-            "关掉下面那个\"化学时间＝物理时间\"开关后才用这个固定步长。\n"
-            "自动模式下它只作为第一帧化学步（还没有累计物理时间）的兜底值。")
-        self.chem_dt_spinbox.valueChanged.connect(self.on_chem_dt_changed)
-        chem_step_layout.addWidget(self.chem_dt_spinbox, 1, 1)
-
-        # 化学时间口径：默认跟随物理累计时间（物理是主时钟）。
-        self.chem_real_time_check = QCheckBox("化学时间＝物理时间（自动）")
-        self.chem_real_time_check.setChecked(bool(self._chem_real_time))
-        self.chem_real_time_check.setToolTip(
-            "勾选：每个物理步把实际 dt（CFL 截断后）累加，化学步用累计值作为\n"
-            "chem_dt。化学和物理共用同一个时钟，换机器、改粒子数都不会产生时差。\n"
-            "注意物理本身受 CFL 限制，60FPS/3 子步约 0.285× 实时，所以化学时间\n"
-            "也会按同样倍率慢于墙钟——这是物理一致性的代价。\n"
-            "取消勾选：改用上面的固定步长，便于快速复现实验。")
-        self.chem_real_time_check.toggled.connect(self.on_chem_real_time_toggled)
-        chem_step_layout.addWidget(self.chem_real_time_check, 2, 0, 1, 2)
-
-        self.chem_dt_auto_label = QLabel("自动值: 等待仿真运行")
-        self.chem_dt_auto_label.setStyleSheet("color: #9e9e9e; font-size: 9px;")
-        chem_step_layout.addWidget(self.chem_dt_auto_label, 3, 0, 1, 2)
-
-        # 溶解/传质加速倍率：只乘在动力学速率上，不动 PHREEQC 平衡。
-        chem_step_layout.addWidget(QLabel("溶解/传质倍率:"), 4, 0)
-        self.kinetics_scale_spinbox = QDoubleSpinBox()
-        self.kinetics_scale_spinbox.setRange(0.1, 1000.0)
-        self.kinetics_scale_spinbox.setDecimals(2)
-        self.kinetics_scale_spinbox.setValue(
-            float(self._kinetics_time_scale))
-        self.kinetics_scale_spinbox.setSuffix(" ×")
-        self.kinetics_scale_spinbox.setToolTip(
-            "只加速固相溶解与气泡传质（1× = 真实化学时间，1000× = 演示加速）；"
-            "不改变 PHREEQC 的平衡计算。误差目标是主场景约 2× 以内。")
-        self.kinetics_scale_spinbox.valueChanged.connect(
-            self.on_kinetics_scale_changed)
-        chem_step_layout.addWidget(self.kinetics_scale_spinbox, 4, 1)
-
-        # 自动模式下手动步长不参与计算，禁用以免看起来像还在生效
-        self.chem_dt_spinbox.setEnabled(not self._chem_real_time)
-        
-        chem_step_group.setLayout(chem_step_layout)
-        layout.addWidget(chem_step_group)
-        
-        # 化学组分显示
-        component_group = QGroupBox("化学组分")
-        component_layout = QVBoxLayout()
-        
-        self.component_list = QTextEdit()
-        self.component_list.setMaximumHeight(150)
-        self.component_list.setReadOnly(True)
-        component_layout.addWidget(self.component_list)
-        
-        component_group.setLayout(component_layout)
-        layout.addWidget(component_group)
-        
-        layout.addStretch()
-        return widget
+        """化学参数页签：本体在 gui/panels/chemistry_tab.build_chemistry_tab。"""
+        return build_chemistry_tab(self)
     
     def on_kinetics_scale_changed(self, value: float) -> None:
         """把溶解/传质倍率排队发给 worker；仿真中立即生效。"""
@@ -1454,35 +671,8 @@ class CoupledSimulationMainWindow(QMainWindow):
             "只对之后新放入的液体粒子生效。")
 
     def create_concentration_group(self) -> QGroupBox:
-        """液体浓度控件组（对数滑条 + 数字框 + 提示），挂在右侧物质库栏。"""
-        group = QGroupBox("当前液体浓度")
-        grid = QGridLayout(group)
-
-        self.liquid_conc_slider = QSlider(Qt.Horizontal)
-        self.liquid_conc_slider.setRange(0, self.CONC_SLIDER_STEPS)
-        self.liquid_conc_slider.setToolTip(
-            "对数刻度：每格乘同一个倍率，从最稀到最浓跨 6 个数量级。\n"
-            "滑块够不到的更稀区间可以直接在右边的框里输入。")
-        self.liquid_conc_slider.valueChanged.connect(self.on_liquid_conc_slider_moved)
-        grid.addWidget(self.liquid_conc_slider, 0, 0, 1, 2)
-
-        grid.addWidget(QLabel("浓度 (mol/L):"), 1, 0)
-        self.liquid_conc_spin = MolaritySpinBox()
-        self.liquid_conc_spin.setDecimals(self.CONC_DECIMALS)
-        self.liquid_conc_spin.setSuffix(" mol/L")
-        self.liquid_conc_spin.setToolTip(
-            "当前液体的溶质摩尔浓度，可直接输入数值。\n"
-            "只对该液体之后新生成的粒子生效，已经存在的水滴不会被抹掉重算。\n"
-            "上限取实测 RunCells 仍收敛的范围；再高 PHREEQC 的 state-0\n"
-            "模型失真（pH 会掉到 -0.85 以下），会被拒绝。")
-        self.liquid_conc_spin.valueChanged.connect(self.on_liquid_molarity_changed)
-        grid.addWidget(self.liquid_conc_spin, 1, 1)
-
-        self.liquid_conc_hint = QLabel("")
-        self.liquid_conc_hint.setWordWrap(True)
-        self.liquid_conc_hint.setStyleSheet("color: #9e9e9e; font-size: 9px;")
-        grid.addWidget(self.liquid_conc_hint, 2, 0, 1, 2)
-        return group
+        """液体浓度组：本体在 gui/panels/substance_dock.build_concentration_group。"""
+        return build_concentration_group(self)
 
     def on_grain_radius_changed(self, value: float) -> None:
         """投放固体的等效晶粒半径（毫米，0=自动）；只影响之后投放的固体。"""
@@ -1490,185 +680,8 @@ class CoupledSimulationMainWindow(QMainWindow):
         self.worker_grain_radius_requested.emit(self._grain_radius_mm)
 
     def create_monitoring_tab(self) -> QWidget:
-        """创建实时监控标签页"""
-        widget = QWidget()
-        layout = QVBoxLayout(widget)
-        layout.setSpacing(15)
-
-        inventory_group = QGroupBox("整杯物质总量")
-        inventory_layout = QVBoxLayout()
-        self.inventory_summary = QLabel("等待仿真数据...")
-        self.inventory_summary.setWordWrap(True)
-        inventory_layout.addWidget(self.inventory_summary)
-        self.inventory_table = QTableWidget(0, 4)
-        self.inventory_table.setHorizontalHeaderLabels(["相态", "物质 / 基团", "总量", "单位"])
-        self.inventory_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self.inventory_table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.inventory_table.verticalHeader().setVisible(False)
-        self.inventory_table.horizontalHeader().setSectionResizeMode(
-            1, QHeaderView.Stretch)
-        self.inventory_table.setMaximumHeight(190)
-        self.inventory_table.setStyleSheet(
-            "QTableWidget { background-color: #353535; color: white; gridline-color: #555; }"
-            "QHeaderView::section { background-color: #444; color: white; }")
-        inventory_layout.addWidget(self.inventory_table)
-        inventory_note = QLabel(
-            "水相按 mol/kgw × 化学单元水质量计算，仅统计有粒子的单元；"
-            "固相与气相按当前 PHREEQC 库存。元素总量与物种总量分开列示，不能相加为化合物摩尔数。")
-        inventory_note.setWordWrap(True)
-        inventory_note.setStyleSheet("color: #aaaaaa; font-size: 9px;")
-        inventory_layout.addWidget(inventory_note)
-        inventory_group.setLayout(inventory_layout)
-        layout.addWidget(inventory_group)
-
-        viz_group = QGroupBox("空间分布图（化学 / 温度）")
-        viz_layout = QVBoxLayout()
-        field_controls = QHBoxLayout()
-        field_controls.addWidget(QLabel("分布指标:"))
-        self.field_combo = QComboBox()
-        self.field_combo.addItem("自动溶质", "solute")
-        self.field_combo.addItem("pH", "ph")
-        self.field_combo.addItem("温度场 (°C)", "temperature")
-        self.field_combo.currentIndexChanged.connect(
-            self._on_distribution_field_changed)
-        field_controls.addWidget(self.field_combo, 1)
-        field_controls.addWidget(QLabel("显示:"))
-        self.field_mode_combo = QComboBox()
-        self.field_mode_combo.addItem("浓度", False)
-        self.field_mode_combo.addItem("物质量", True)
-        self.field_mode_combo.currentIndexChanged.connect(
-            self._on_distribution_mode_changed)
-        field_controls.addWidget(self.field_mode_combo)
-        viz_layout.addLayout(field_controls)
-        self.concentration_viz = ChemistryVisualizationWidget()
-        viz_layout.addWidget(self.concentration_viz)
-        viz_group.setLayout(viz_layout)
-        layout.addWidget(viz_group)
-
-        color_group = QGroupBox("粒子浓度着色")
-        color_layout = QVBoxLayout()
-        color_controls = QHBoxLayout()
-        color_controls.addWidget(QLabel("着色指标:"))
-        self.particle_field_combo = QComboBox()
-        self.particle_field_combo.addItem("pH", "ph")
-        self.particle_field_combo.currentIndexChanged.connect(
-            self._on_particle_field_changed)
-        color_controls.addWidget(self.particle_field_combo, 1)
-        color_controls.addWidget(QLabel("色阶:"))
-        self.particle_scale_combo = QComboBox()
-        self.particle_scale_combo.addItem("对数", True)
-        self.particle_scale_combo.addItem("线性", False)
-        self.particle_scale_combo.currentIndexChanged.connect(
-            self._on_particle_scale_changed)
-        color_controls.addWidget(self.particle_scale_combo)
-        color_layout.addLayout(color_controls)
-        self.particle_color_legend = QLabel(
-            "当前：pH；蓝 → 绿 → 红；灰色表示该粒子无数据")
-        self.particle_color_legend.setWordWrap(True)
-        self.particle_color_legend.setStyleSheet("color: #aaaaaa; font-size: 9px;")
-        color_layout.addWidget(self.particle_color_legend)
-        color_group.setLayout(color_layout)
-        layout.addWidget(color_group)
-        
-        # 性能监控
-        perf_group = QGroupBox("性能监控")
-        perf_layout = QGridLayout()
-        
-        perf_layout.addWidget(QLabel("FPS:"), 0, 0)
-        self.fps_label = QLabel("0")
-        perf_layout.addWidget(self.fps_label, 0, 1)
-        
-        perf_layout.addWidget(QLabel("物理计算时间:"), 0, 2)
-        self.physics_time_label = QLabel("0ms")
-        perf_layout.addWidget(self.physics_time_label, 0, 3)
-        
-        perf_layout.addWidget(QLabel("化学计算时间:"), 1, 0)
-        self.chemistry_time_label = QLabel("0ms")
-        perf_layout.addWidget(self.chemistry_time_label, 1, 1)
-        
-        perf_layout.addWidget(QLabel("内存使用:"), 1, 2)
-        self.memory_label = QLabel("0MB")
-        perf_layout.addWidget(self.memory_label, 1, 3)
-        
-        perf_group.setLayout(perf_layout)
-        layout.addWidget(perf_group)
-        
-        # 摄像机控制
-        camera_group = QGroupBox("摄像机控制")
-        camera_layout = QGridLayout()
-        
-        camera_layout.addWidget(QLabel("水平角度:"), 0, 0)
-        self.camera_angle_x_label = QLabel("0.00")
-        camera_layout.addWidget(self.camera_angle_x_label, 0, 1)
-        
-        camera_layout.addWidget(QLabel("垂直角度:"), 0, 2)
-        self.camera_angle_y_label = QLabel("0.00")
-        camera_layout.addWidget(self.camera_angle_y_label, 0, 3)
-        
-        camera_layout.addWidget(QLabel("距离:"), 1, 0)
-        self.camera_distance_label = QLabel("1.00")
-        camera_layout.addWidget(self.camera_distance_label, 1, 1)
-        
-        # 重置摄像机按钮
-        self.reset_camera_btn = QPushButton("重置摄像机")
-        self.reset_camera_btn.clicked.connect(self.reset_camera_view)
-        camera_layout.addWidget(self.reset_camera_btn, 1, 2, 1, 2)
-        
-        camera_group.setLayout(camera_layout)
-        layout.addWidget(camera_group)
-        
-        # 粒子生成控制
-        particle_group = QGroupBox("粒子生成控制")
-        particle_layout = QGridLayout()
-        
-        particle_layout.addWidget(QLabel("当前液体类型:"), 0, 0)
-        self.fluid_type_label = QLabel("1 (水)")
-        self.fluid_type_label.setStyleSheet("color: #4fc3f7; font-weight: bold;")
-        particle_layout.addWidget(self.fluid_type_label, 0, 1)
-        
-        # 液体类型说明
-        type_info = QLabel("鼠标左键: 生成粒子\nCtrl+滚轮: 切换液体类型\n右键拖拽: 旋转视角")
-        type_info.setStyleSheet("color: #aaaaaa; font-size: 9px;")
-        particle_layout.addWidget(type_info, 1, 0, 1, 2)
-        
-        # 液体类型详细说明 —— 内容随场景白名单重建（见 _rebuild_fluid_desc_labels）。
-        # 用独立的 QVBoxLayout 承载说明行，切换场景时整块替换。
-        fluid_desc_host = QWidget()
-        self.fluid_desc_layout = QVBoxLayout(fluid_desc_host)
-        self.fluid_desc_layout.setContentsMargins(0, 0, 0, 0)
-        self.fluid_desc_layout.setSpacing(2)
-        particle_layout.addWidget(fluid_desc_host, 2, 0, 1, 2)
-        self.fluid_desc_labels = []
-
-        # 液体浓度控件已挪到右侧 3D 视口下方（见 create_concentration_group），
-        # 左栏这里只留粒子数量等生成参数。
-
-        # 每次点击放入的粒子数量（间距 2r 的近立方点阵）
-        particle_layout.addWidget(QLabel("每次生成粒子数:"), 3, 0)
-        self.particle_count_spin = QSpinBox()
-        self.particle_count_spin.setRange(1, 20000)
-        self.particle_count_spin.setValue(8)      # 默认与旧的 2x2x2 一致
-        self.particle_count_spin.setSingleStep(8)
-        self.particle_count_spin.setToolTip(
-            "鼠标左键单击/按住时，每次放入的粒子个数。\n"
-            "粒子按间距 2r 的点阵排布，例如 8=2x2x2、1000=10x10x10。\n"
-            "超过约 2000 个会分块逐层灌注（每块间自动跑几帧物理），\n"
-            "这样大批量不会像瞬移一块水那样炸开。\n"
-            "单次上限 20000：再大的量实测会把水打飞，请分多次点击。")
-        particle_layout.addWidget(self.particle_count_spin, 3, 1)
-
-        particle_layout.addWidget(
-            QLabel("按住左键会每 50ms 追加一批；大批量自动分块灌注，单次上限 20000。"),
-            4, 0, 1, 2)
-        
-        particle_group.setLayout(particle_layout)
-        layout.addWidget(particle_group)
-        
-        layout.addStretch()
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setWidget(widget)
-        return scroll
+        """实时监控页签：本体在 gui/panels/monitoring_tab.build_monitoring_tab。"""
+        return build_monitoring_tab(self)
 
     _FIELD_LABELS = {
         "solute": "自动溶质",
@@ -1876,76 +889,12 @@ class CoupledSimulationMainWindow(QMainWindow):
             logger.error(traceback.format_exc())
 
     def create_placeholder_panel(self) -> QWidget:
-        """创建占位面板（当3D渲染不可用时）"""
-        panel = QFrame()
-        panel.setMinimumWidth(200)
-        panel.setStyleSheet("""
-            QFrame {
-                background-color: #1e1e1e;
-                border: 1px dashed #444444;
-            }
-            QLabel {
-                color: #888888;
-                font-size: 12px;
-                font-style: italic;
-            }
-        """)
-        
-        layout = QVBoxLayout(panel)
-        layout.setContentsMargins(20, 20, 20, 20)
-        
-        # 添加提示文本
-        placeholder_label = QLabel("3D渲染模块不可用\n\n请安装必要的依赖:\n• moderngl\n• OpenGL 3.3+支持")
-        placeholder_label.setAlignment(Qt.AlignCenter)
-        placeholder_label.setWordWrap(True)
-        layout.addWidget(placeholder_label)
-        
-        # 添加更多信息
-        info_label = QLabel("化学浓度可视化在左侧\n实时监控标签页中显示")
-        info_label.setAlignment(Qt.AlignCenter)
-        info_label.setStyleSheet("color: #666666; font-size: 10px;")
-        layout.addWidget(info_label)
-        
-        layout.addStretch()
-        return panel
+        """无 3D 时的占位面板：本体在 gui/panels/right_panel.build_placeholder_panel。"""
+        return build_placeholder_panel(self)
     
     def create_right_panel(self) -> QWidget:
-        """创建右侧面板（3D渲染）"""
-        if not MODULAR_MESH_AVAILABLE:
-            # 如果模块化网格系统不可用，返回空面板
-            panel = QFrame()
-            layout = QVBoxLayout(panel)
-            layout.addWidget(QLabel("3D渲染模块不可用"))
-            return panel
-            
-        try:
-            # 创建3D渲染面板
-            panel = QFrame()
-            layout = QVBoxLayout(panel)
-            
-            # 创建网格系统和渲染器
-            self.mesh_system = create_mesh_system()
-            self.opengl_renderer = OpenGLRenderer(self.mesh_system)
-            
-            # 3D 控件本体在 `gui/opengl_widget.py`（本次拆分是纯移动）。这里只装配：
-            # 网格系统与渲染器在上面建好，三个鼠标信号在 setup_simulation_thread
-            # 连到 worker（鼠标只投递位置/类型/个数），粒子数 spinbox 在这里接。
-            self.opengl_widget = QOpenGLWrapper(self.opengl_renderer, self.mesh_system)
-            # 左侧面板在右侧面板之前创建，spinbox 一定已存在。
-            # 两边都在主线程：valueChanged 与鼠标事件串行。
-            self.opengl_widget.set_particle_count(self.particle_count_spin.value())
-            self.particle_count_spin.valueChanged.connect(
-                self.opengl_widget.set_particle_count)
-            layout.addWidget(self.opengl_widget)
-
-            return panel
-        except Exception as e:
-            logger.error(f"创建3D渲染面板失败: {e}")
-            # 返回错误面板
-            panel = QFrame()
-            layout = QVBoxLayout(panel)
-            layout.addWidget(QLabel(f"3D渲染初始化失败: {str(e)}"))
-            return panel
+        """右侧 3D 面板：本体在 gui/panels/right_panel.build_right_panel。"""
+        return build_right_panel(self)
     
     def initialize_chemistry_system(self):
         """初始化化学系统
