@@ -390,17 +390,19 @@ class TestCoupledCombustionStep(unittest.TestCase):
         self.assertAlmostEqual(float(stats["o2_from_solid_mol"]), burned,
                                places=12)
         self.assertAlmostEqual(float(stats["o2_from_pore_mol"]), 0.0, places=15)
-        # 氧化剂被真实扣掉，残渣按 2 KNO3 -> 2 KNO2 + O2 生成
+        # 氧化剂被真实扣掉，残渣按燃料语境的 B 口径
+        # 2 KNO3 -> K2O + N2 + 2.5 O2 生成，即 1.25 mol O2 / mol KNO3
         left = float(sim._solid_phase_moles[0]["Niter"])
         self.assertLess(left, 1.0e-3)
         used = 1.0e-3 - left
-        self.assertAlmostEqual(used, burned / 0.5, places=12)
-        self.assertAlmostEqual(sim._residue_moles[0]["KNO2"], used, places=15)
+        self.assertAlmostEqual(used, burned / 1.25, places=12)
+        self.assertAlmostEqual(sim._residue_moles[0]["K2O"], used * 0.5,
+                               places=15)
         # 把氧从晶格里挖出来要吸热：这份成本不在碳的 ΔHc 里，单独入账
         self.assertLess(float(stats["oxidizer_heat_w"]), 0.0)
         self.assertAlmostEqual(
             float(stats["oxidizer_heat_w"]),
-            -used * 124800.0 / 1.0, places=9)
+            -used * 312800.0 / 1.0, places=9)
 
     def test_solid_fuel_without_oxidizer_starves_in_airless_cell(self):
         """对照组：同样缺氧但没有氧化剂，就一格也烧不动——账本才是原因。"""
@@ -419,6 +421,37 @@ class TestCoupledCombustionStep(unittest.TestCase):
         self.assertAlmostEqual(float(stats["o2_from_solid_mol"]), 0.0, places=15)
         self.assertAlmostEqual(float(sim._solid_phase_moles[0]["C"]),
                                1.0e-3, places=15)
+
+    def test_oxidizer_next_to_fuel_is_reduced_not_thermally_cracked(self):
+        """同格有燃料时，放氧型氧化剂不做热解放氧——氧由燃料直接夺走。
+
+        KNO3 的热解 Arrhenius 在火焰温度下 k≈350/s，不门控的话它每一步都抢在
+        燃烧前把库存吃掉，产量停在第一级的 0.5 O2/mol、残渣记成 KNO2。实测
+        20 g 黑火药因此有 76% 的氧得从空气里借（敞口炮药变成"靠吸氧才烧动"）。
+        三个条件缺一就放行，所以逐个反例都验一遍。
+        """
+        import phase_transitions as phase
+        sim = self._make_sim()
+        o2_release = phase.DecompositionProducts(gas=(("O2(g)", 0.5),))
+        both = {"Niter": 1.0e-3, "C": 1.0e-3}
+        only_oxidizer = {"Niter": 1.0e-3}
+        # 有燃料 + 放氧 + 是氧化剂 → 交给接触还原（B 口径 1.25 O2）
+        self.assertTrue(
+            sim._oxygen_held_for_nearby_fuel("Niter", o2_release, both))
+        # 本格没燃料：单纯加热，照旧热解放氧
+        self.assertFalse(
+            sim._oxygen_held_for_nearby_fuel("Niter", o2_release,
+                                             only_oxidizer))
+        # 放的不是氧（同样的氧化剂，产物只写 CO2）：拦不到，照旧热解
+        self.assertFalse(sim._oxygen_held_for_nearby_fuel(
+            "Niter", phase.DecompositionProducts(gas=(("CO2(g)", 1.0),)),
+            both))
+        # 不在氧化剂账本里的相（蔗糖自己会热解）：拦不到它
+        self.assertFalse(
+            sim._oxygen_held_for_nearby_fuel("Sucrose", o2_release, both))
+        # 同格的"燃料"得真的有量，烧完的残渣不算
+        self.assertFalse(sim._oxygen_held_for_nearby_fuel(
+            "Niter", o2_release, {"Niter": 1.0e-3, "C": 0.0}))
 
     def test_liquid_fuel_fraction_and_exhaustion(self):
         sim = self._make_sim()

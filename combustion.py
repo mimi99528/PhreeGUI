@@ -95,10 +95,19 @@ class FuelSpec:
     pyrolysis_rate_per_s: float = 0.02
     # 可选：燃烧速率的活化能 J/mol。0（默认）= 常数烧速（旧行为：过自燃点后
     # 按固定快慢烧，温度只决定点没点着）。>0 时烧速按
-    #   k(T) = burn_rate_per_s · exp(-Ea/R·(1/T - 1/T_ign))
-    # 相对该燃料的点火温度放大，于是"温度越高烧得越猛"。T_ign 取点火阈值
-    # 作参考点，保证恰过线时 k≈原常数，不突变。属演示尺度，非实测。
+    #   k(T) = burn_rate_per_s · max(1, exp(-Ea/R·(1/T - 1/T_ign)))
+    # 相对该燃料的点火温度放大，于是"温度越高烧得越猛"；热解速率 pyrolysis_rate_per_s
+    # 用同一个 Ea，参考温度换成热解阈值（280 ℃），否则糖在 2000 ℃ 的火焰里
+    # 还按冷糖的 0.02/s 炭化。T_ign 取点火阈值
+    # 作参考点，保证恰过线时 k≈原常数，不突变；冷端钳在 1.0，绝不低于原值
+    # （火头烧到的单元必须立刻按原速烧，见 _burn_amount 里的说明）。属演示尺度。
     burn_arrhenius_ea_j_mol: float = 0.0
+    # 与固体氧化剂磨在同一格（预制混合物）时的烧速 s^-1，0 = 沿用
+    # burn_rate_per_s。这条不是"温度更高"也不是"氧更多"，而是**接触状态**
+    # 不同：炮药/硝糖里氧化剂和燃料原子级贴着，反应不受氧扩散限制，
+    # 实测燃速是同一物质在空气里的几十倍。取值 = 实测燃速 ÷ 单元厚度
+    # （12 mm 格：炮药约 10 mm/s、硝糖约 5～10 mm/s）。
+    contact_burn_rate_per_s: float = 0.0
     # 火焰色温与火焰本色，只用于着色（fire.py 的焰色合成），不参与任何热量
     # 账目。flame_temp_c 取该燃料在空气里的绝热火焰温度量级（演示取值，
     # 不是配平计算结果）：温度场单元代表的是"被加热到几度的介质"，火焰
@@ -182,6 +191,8 @@ FUELS: Dict[str, FuelSpec] = {
         "sulfur_s", "硫粉", PHASE_SOLID, "S",
         o2_per_mol=1.0, heat_j_per_mol=297000.0,
         ignition_c=232.0, burn_rate_per_s=0.15,
+        # 硫先熔（115 ℃）后烧，是黑火药里的点火桥；与 KNO3 同格按混合物燃速。
+        contact_burn_rate_per_s=1.2,
         gas_products=(("SO2", 1.0),),
         phase_name="Sulfur", molar_mass_g=32.06, density_kg_m3=2070.0,
         flame_temp_c=1200.0, flame_tint_rgb=(0.30, 0.45, 1.00),
@@ -190,6 +201,17 @@ FUELS: Dict[str, FuelSpec] = {
         "c_s", "木炭", PHASE_SOLID, "C",
         o2_per_mol=1.0, heat_j_per_mol=393500.0,
         ignition_c=350.0, burn_rate_per_s=0.05,
+        # 空气里单烧碳（木炭/焦炭/烟炱）本来就慢：12 mm 炭块按实测表面燃速
+        # 0.1 mm/s 折算约 0.01/s，0.05 已经不慢，所以单质这一档不动。
+        # 但碳在黑火药里不是"块"，是和 KNO3 磨在一起的细粉：敞口黑火药实测
+        # 燃速约 10 mm/s，除以 12 mm 单元厚度 ≈ 0.8/s。
+        contact_burn_rate_per_s=0.8,
+        # 有效活化能（不是文献值——文献上碳氧化 Ea 80~160 kJ/mol，在本模型的
+        # 显式步长下会一步烧光）。取 20 kJ/mol 让 k 在 350 ℃ 恰过线时仍是
+        # 0.05/s、在 2000 ℃ 放大 20 倍到 1/s，即"细碳粉在火焰里 1 s 量级烧完"。
+        # 副作用：整块煤被烧到 2000 ℃ 时也会几秒烧尽（真实煤块是几分钟量级），
+        # burn_rate_per_s 没有粒径项，这是它固有的粗糙处。
+        burn_arrhenius_ea_j_mol=20000.0,
         gas_products=(("CO2", 1.0),),
         phase_name="C", molar_mass_g=12.01, density_kg_m3=2260.0,
         # 木炭表面燃烧几乎没有可见火焰，发光来自 ~1100°C 的红热炭面，
@@ -288,6 +310,27 @@ def effective_ignition_c(fuel: FuelSpec, threshold_c: float) -> float:
     if not math.isfinite(line):
         return float(fuel.ignition_c)
     return float(min(line, float(fuel.ignition_c)))
+
+
+def temperature_gain(ea_j_mol: float, temperature_c: float,
+                     ref_c: float) -> float:
+    """速率随温度的放大倍数，冷端钳在 1.0（只快不慢）。
+
+    以 ref_c 为参考点：恰到参考温度时倍数=1，所以填进去的 burn_rate_per_s
+    就是"刚过线"那一档的速率，不会被这条偷偷改掉。钳在 1.0 而不是让它按
+    指数往下掉，是因为 fire.py 的 burning_keys 契约写的是"火头已经烧到
+    这里、无视点火温度直接烧"——让 Arrhenius 在 25 ℃ 把速率缩到 1/67，
+    火头自己就熄了（实测 20 g 黑火药烧掉 90% 从 28 s 涨回 64 s）。
+    """
+    ea = float(ea_j_mol)
+    if not ea or not math.isfinite(ea):
+        return 1.0
+    tk = max(1.0, float(temperature_c) + 273.15)
+    t_ref = max(1.0, float(ref_c) + 273.15)
+    factor = math.exp(-ea / R_GAS_J_MOL_K * (1.0 / tk - 1.0 / t_ref))
+    if not math.isfinite(factor):
+        return 1.0
+    return max(1.0, factor)
 
 
 @dataclass
@@ -422,13 +465,13 @@ class CombustionModel:
                  temperature_c: float = 25.0,
                  o2_avail: Optional[float] = None,
                  o2_factor: float = 1.0,
-                 cell: Optional[int] = None) -> float:
+                 cell: Optional[int] = None, contact: bool = False) -> float:
             """烧掉这一帧的量。o2_avail 给定 = 只用该单元的本地氧池封顶；
             不给 = 用全局顶氧池（旧的先热先得行为）。"""
             nonlocal o2_left, o2_used
             cap = o2_left if o2_avail is None else max(0.0, float(o2_avail))
             amount = self._burn_amount(
-                spec, fuel_moles, dt, cap, temperature_c, o2_factor)
+                spec, fuel_moles, dt, cap, temperature_c, o2_factor, contact)
             if amount <= 0.0:
                 return 0.0
             need = amount * spec.o2_per_mol
@@ -512,7 +555,8 @@ class CombustionModel:
                             o2_avail=local_left[cell],
                             o2_factor=gas_transport.oxygen_rate_factor(
                                 cell_o2[cell].mole_fraction),
-                            cell=cell)
+                            cell=cell,
+                            contact=float(cell_o2[cell].solid_o2_moles) > 0.0)
                     else:
                         amount = burn(spec, moles, temp)
                     if amount > 0.0:
@@ -534,8 +578,13 @@ class CombustionModel:
                 if (temp >= self.pyrolysis_threshold_c
                         and (spec.pyrolysis_products
                              or spec.pyrolysis_char_per_mol > 0.0)):
-                    pyro = moles * (1.0 - math.exp(
-                        -spec.pyrolysis_rate_per_s * dt))
+                    # 热解同样越热越猛：pyrolysis_rate_per_s 是"刚过分解阈值"
+                    # 那一档的速率，糖在 2000 ℃ 的火焰里不该还按冷糖的 0.02/s
+                    # 炭化（那意味着 t99=230 s，而真实一勺糖在火上十几秒就烧穿）。
+                    pyro_k = float(spec.pyrolysis_rate_per_s) * temperature_gain(
+                        spec.burn_arrhenius_ea_j_mol, temp,
+                        self.pyrolysis_threshold_c)
+                    pyro = moles * (1.0 - math.exp(-pyro_k * dt))
                     if pyro > 0.0:
                         heat[cell] += pyro * spec.pyrolysis_heat_j_per_mol
                         add_products(spec, pyro, from_pyrolysis=True, cell=cell)
@@ -626,17 +675,18 @@ class CombustionModel:
     def _burn_amount(
         spec: FuelSpec, moles: float, dt: float, o2_available: float,
         temperature_c: float = 25.0, o2_factor: float = 1.0,
+        contact: bool = False,
     ) -> float:
         rate_k = float(spec.burn_rate_per_s)
         ea = float(getattr(spec, "burn_arrhenius_ea_j_mol", 0.0))
-        if ea and math.isfinite(ea):
-            # 以该燃料点火温度为参考：恰过线时 k≈原常数，越热放大越多。
-            tk = max(1.0, float(temperature_c) + 273.15)
-            t_ref = max(1.0, float(spec.ignition_c) + 273.15)
-            factor = math.exp(
-                -ea / R_GAS_J_MOL_K * (1.0 / tk - 1.0 / t_ref))
-            if math.isfinite(factor) and factor > 0.0:
-                rate_k = float(spec.burn_rate_per_s) * factor
+        # 越热越猛，以该燃料的点火温度为参考：恰过线时 k=原常数，越热放大越多
+        rate_k *= temperature_gain(ea, temperature_c, spec.ignition_c)
+        if contact:
+            # 本格同时有固体氧化剂和燃料 = 预制混合物，按混合物的燃速烧。
+            # contact_burn_rate_per_s 取的是实测燃速（在自己火焰温度下量的），
+            # 温度增益已经含在那个数字里，所以这条是取大而不是再乘一遍。
+            rate_k = max(rate_k, float(
+                getattr(spec, "contact_burn_rate_per_s", 0.0)))
         # 缺氧折减进速率而不是只封顶：氧分压低的单元本来就烧得慢，不是"想烧
         # 但被配额卡住"。默认 1.0 = 旧行为（烧速与氧无关）。
         rate_k *= max(0.0, min(1.0, float(o2_factor)))

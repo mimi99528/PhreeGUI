@@ -667,7 +667,8 @@ def build_backfill(data: dict) -> BackFillPlan:
                       "ignition_c": "ignition_c", "burn_rate_per_s": "burn_rate_per_s",
                       "water_vapor_per_mol": "water_vapor_per_mol",
                       "lfl_pct": "lfl_pct", "ufl_pct": "ufl_pct",
-                      "burn_arrhenius_ea_j_mol": "burn_arrhenius_ea_j_mol"}
+                      "burn_arrhenius_ea_j_mol": "burn_arrhenius_ea_j_mol",
+                      "contact_burn_rate_per_s": "contact_burn_rate_per_s"}
             for yk, fld in direct.items():
                 if comb.get(yk) is not None:
                     ck[fld] = float(comb[yk])

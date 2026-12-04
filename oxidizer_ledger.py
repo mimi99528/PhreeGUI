@@ -11,7 +11,8 @@
   A 自分解放 O2：加热固体，O2 进气相。ENDPOINT 与 YAML 的 decomposition 块同一套，
     所以这本账和热分解动力学不会对不上。
   B 被强还原剂夺氧（Fe2O3 到 Fe 是 1.5，到 Fe3O4 只有 0.167）：值随还原终点变，
-    只在铝热这类场景成立。本模块对 Hematite 这一条按 B 记（燃料语境），其余按 A。
+    只在铝热这类场景成立。本模块对 Hematite 和 Niter 按 B 记（燃料语境：旁边
+    就是碳/糖这类燃料），其余按 A。
   C 含氧但不放氧：CaCO3 的 CO2、石膏的 2 个结晶水，一律 0，不进账本。
 
 每摩尔氧化剂记录三件事（数字来自配平方程式，不是拟合）：
@@ -60,9 +61,15 @@ class OxidizerSpec:
 #       焓按 Hess 只有 ≈−12 kJ/mol（微放热），且 DSC 文献普遍报吸热峰——符号本身
 #       就有冲突，所以这里不押大数：量级 12 kJ/mol，误差 ±10。曾经按"氧化还原
 #       应该放热"的直觉写了 80 kJ/mol，等于每 kg 高锰酸钾白送 0.5 MJ 热源。
-#   2 KNO3 -> 2 KNO2 + O2              0.5 O2/mol；~400 °C。
-#       吸热 124.8 kJ/mol（ΔHf KNO2 取 −369.8）；另一派取 −394.0 会得 100.6，
-#       两说未决，取 CRC 系那个。
+#   2 KNO3 -> K2O + N2 + 2.5 O2         1.25 O2/mol，B 口径（燃料语境）：
+#       旁边有碳/糖时 N 一路到 N2、K 落到 K2O/K2S，这才是炮药与硝糖真正的供氧
+#       量级。吸热 312.8 kJ/mol = 0.5·ΔHf(K2O,−363.7) − ΔHf(KNO3,−494.6)。
+#       单纯加热（无燃料）只到第一级 2KNO3->2KNO2+O2（0.5 O2，~400 °C，吸热
+#       124.8），那条写在 YAML 的 decomposition 里。两条通道抢同一份 KNO3 库存，
+#       同格有燃料时热解放氧那条会被跳过（coupled_simulation.
+#       _oxygen_held_for_nearby_fuel），否则火焰温度下 Arrhenius 瞬间抢完，
+#       产量永远停在 0.5。改任何一条都要同时看另一条的 note。
+#       有硫时 K 更可能落 K2S（上限 1.5 O2/mol），库里无 K2S 相，取 1.25 作折中。
 #   2 MnO2 -> Mn2O3 + 0.5 O2           0.25 O2/mol；530–600 °C。吸热 40.5 kJ/mol。
 #       注意残渣系数是 0.5，不是 1.0（写成 1.0 就不平 Mn）。
 #   Fe2O3 -> 2 Fe + 1.5 O2             1.5 O2/mol，B 口径：只有 Al/Mg 这类强还原剂
@@ -83,9 +90,10 @@ _register(OxidizerSpec(
     1, 12000.0, label="高锰酸钾供氧",
     note="2KMnO4->K2MnO4+MnO2+O2；首级焓符号文献冲突，量级 ±10 kJ/mol"))
 _register(OxidizerSpec(
-    "Niter", "kno3_s", 0.5, (("KNO2", 1.0),),
-    2, -124800.0, label="硝酸钾供氧",
-    note="2KNO3->2KNO2+O2；ΔHf(KNO2) 两说（−369.8/−394.0），取 CRC 系"))
+    "Niter", "kno3_s", 1.25, (("K2O", 0.5),),
+    2, -312800.0, label="硝酸钾供氧",
+    note="燃料语境 B 口径 2KNO3->K2O+N2+2.5O2；单纯加热走 decomposition 的"
+         "第一级 0.5 O2/残渣 KNO2，两条通道共用同一份库存但产量不同"))
 _register(OxidizerSpec(
     "Pyrolusite", "mno2_s", 0.25, (("Mn2O3", 0.5),),
     3, -40500.0, label="二氧化锰供氧",

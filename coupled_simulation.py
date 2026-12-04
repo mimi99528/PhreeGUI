@@ -1155,13 +1155,12 @@ class CoupledSimulation:
             stats["o2_unpaid_mol"] = max(0.0, intake - float(taken))
         return stats
 
-    def _cell_oxygen_states(self, cells, needs: Optional[Dict[int, float]] = None
-                            ) -> Dict[int, gas_transport.CellOxygen]:
+    def _cell_oxygen_states(self,
+                            cells) -> Dict[int, gas_transport.CellOxygen]:
         """给有燃料的单元各准备一份 CellOxygen（现成氧 + 氧分压 + 化合氧）。
 
-        `needs[cell]` 是该格燃料按化学计量要的氧量，用来判断"氧化剂够不够把
-        这格燃料全氧化"——够就按接触还原给满速（粉末磨在一起就是直接接触，
-        不该被气相分压掐死），不够就按比例折减。不传就一律给满速。
+        固体氧化剂只加进"还能烧多少"（moles），不加进"烧得多快"：本格只要还
+        有氧化剂，粉末磨在一起就是直接接触，速率就按该燃料自己的燃速走。
         """
         self._seed_gas_film_air()
         water_l = self._chem_cell_water_liters()
@@ -1176,27 +1175,50 @@ class CoupledSimulation:
                 self._solid_phase_moles[cell], self._residue_moles[cell]))
             state.solid_o2_moles = solid_o2
             if solid_o2 > 0.0:
-                # 本格空气之外还有化合氧可烧，燃烧上限要一起算
+                # 本格空气之外还有化合氧可烧，燃烧上限要一起算。
+                # 这里以前拿 solid_o2/need（"库存够不够把这格燃料全氧化"）
+                # 顶替本地氧分压：黑火药 0.238、硝糖 0.076。再经
+                # gas_transport.oxygen_rate_factor = min(1, frac/0.2095) 折算，
+                # 高于 0.2095 的黑火药被钳回 1.0（毫无影响），硝糖在缺氧格
+                # 只剩 0.076/0.2095=0.363 —— 整个燃烧过程慢 2.75×。可真实的
+                # 富燃混合物本来就喂不满全部化学计量需氧，它照样按自己的燃速
+                # 烧，只是烧不满、余下 CO 和黑烟。"够不够"是总量封顶该管的
+                # （combustion._burn_amount 的 limit），不该管速率。
                 state.moles += solid_o2
-                need = float((needs or {}).get(cell, 0.0))
-                contact = 1.0 if need <= 0.0 else min(1.0, solid_o2 / need)
-                # 氧分压取"空气这条路"与"接触还原这条路"里更强的那条
-                state.mole_fraction = max(state.mole_fraction, contact)
+                state.mole_fraction = max(
+                    state.mole_fraction, gas_transport.AIR_O2_FRACTION)
             states[cell] = state
         return states
 
     def _take_cell_oxygen(self, cell: int, moles: float) -> float:
-        """按单元扣氧：先扣薄层，再扣气泡库存，最后才夺固体氧化剂的化合氧。
+        """按单元扣氧：先夺固体氧化剂的化合氧，再扣薄层，最后扣气泡库存。
 
-        这个顺序就是真实顺序：火焰先吃身边的游离氧（快），游离氧断了才去夺
-        晶格里的氧（慢，且要把氧化剂变成登记过的残渣）。返回扣不到的差额。
+        顺序按"谁离反应面最近"：本格有固体氧化剂时先夺晶格氧（氧化剂就嵌在
+        燃料中间，预制混合物不等空气），氧化剂断了才吃薄层与气泡库存里的游离
+        氧。反过来先扣薄层，在名义步长下火焰永远吃得到新鲜空气，实测 KNO3 的
+        贡献从 50 ms 步长的 1.0e-2 mol 一路掉到 1.6 ms 步长的 0——火药在画面
+        里变成"吸氧"。返回扣不到的差额。
         """
         cell = int(cell)
         want = max(0.0, float(moles))
         if want <= 0.0:
             return 0.0
-        taken = self.gas_film.take_oxygen(cell, want)
-        remaining = want - taken
+        taken = 0.0
+        remaining = want
+        bill = oxidizer_ledger.withdraw(remaining, (
+            self._solid_phase_moles[cell], self._residue_moles[cell]))
+        if bill.o2_moles > 0.0:
+            for _, _, residue_phase, residue_moles in bill.consumed:
+                self._add_solid_product(cell, residue_phase, residue_moles)
+            self._oxidizer_o2_used_mol += bill.o2_moles
+            self._oxidizer_heat_w[cell] = (
+                float(self._oxidizer_heat_w[cell]) + bill.heat_j)
+            taken += bill.o2_moles
+            remaining -= bill.o2_moles
+        if remaining > 1.0e-15:
+            got = self.gas_film.take_oxygen(cell, remaining)
+            remaining -= got
+            taken += got
         if remaining > 1.0e-15:
             inventory = self._gas_comp_moles[cell]
             have = float(inventory.get("O2(g)", 0.0))
@@ -1209,25 +1231,13 @@ class CoupledSimulation:
                     inventory["O2(g)"] = left
                 taken += use
                 remaining -= use
-        if remaining > 1.0e-15:
-            # 夺固体氧化剂的氧：就地扣减并生成残渣，氧化剂不会凭空消失。
-            bill = oxidizer_ledger.withdraw(remaining, (
-                self._solid_phase_moles[cell], self._residue_moles[cell]))
-            if bill.o2_moles > 0.0:
-                for _, _, residue_phase, residue_moles in bill.consumed:
-                    self._add_solid_product(cell, residue_phase, residue_moles)
-                self._oxidizer_o2_used_mol += bill.o2_moles
-                self._oxidizer_heat_w[cell] = (
-                    float(self._oxidizer_heat_w[cell]) + bill.heat_j)
-                taken += bill.o2_moles
-                remaining -= bill.o2_moles
         return max(0.0, remaining)
 
     def _take_cell_gas(self, cell: int, name: str, moles: float) -> float:
         """按单元扣一种游离气体：先扣孔隙薄层，再扣本格气泡库存。返回实扣摩尔数。
 
-        顺序和 _take_cell_oxygen 一样（薄的先扣，因为它就是身边那层气），差别是
-        它不问固体氧化剂——Cl2/NH3/HCl 没有在晶格里的另一本账，扣不到就是真没有。
+        顺序是薄的先扣，因为它就是身边那层气。扣不到就是真没有——Cl2/NH3/HCl
+        没有在晶格里的另一本账，不像氧气那样还能回头夺固体氧化剂。
         """
         cell = int(cell)
         target = str(name)
@@ -1540,16 +1550,8 @@ class CoupledSimulation:
 
         # 每格自己的氧：孔隙薄层 + 气泡库存 + 固体氧化剂的化合氧。摩尔数封顶
         # "还能烧多少"，摩尔分数决定"烧得多快"——这就是缺氧自灭与火靠氧爬的
-        # 机制入口。needs 是化学计量需氧量，用来判断氧化剂够不够喂饱这格燃料。
-        needs: Dict[int, float] = {}
-        for cell, fuels in cell_fuel_moles.items():
-            demand = 0.0
-            for key, moles in fuels.items():
-                spec = combustion.FUELS.get(str(key))
-                if spec is not None:
-                    demand += float(moles) * float(spec.o2_per_mol)
-            needs[cell] = demand
-        cell_o2 = (self._cell_oxygen_states(cell_fuel_moles.keys(), needs)
+        # 机制入口。
+        cell_o2 = (self._cell_oxygen_states(cell_fuel_moles.keys())
                    if self.gas_film.enabled else None)
 
         result = self.combustion.step(
@@ -3155,10 +3157,32 @@ class CoupledSimulation:
         for cell in cells:
             self._pending_solution_moles[int(cell)] = {}
 
+    @staticmethod
+    def _oxygen_held_for_nearby_fuel(
+        phase_name: str, products, inventory: Dict[str, float]
+    ) -> bool:
+        """本格既有固体氧化剂又有燃料时，氧化剂走接触还原而不是热解放氧。
+
+        两条通道抢同一份库存，谁先到谁定产量：热解只有第一级（KNO3 的
+        0.5 O2、残渣 KNO2），接触还原按燃料语境的终点（1.25 O2、残渣 K2O）。
+        火焰温度下 Arrhenius 热解几乎瞬间完成，不设这条的话 B 口径永远轮
+        不上，富燃混合物只能转头去借空气。
+        """
+        if not oxidizer_ledger.is_oxidizer(phase_name):
+            return False
+        if not any(str(name) == "O2(g)" for name, _ in products.gas):
+            return False
+        return any(name != phase_name
+                   and name in combustion.SOLID_FUEL_BY_PHASE
+                   and float(moles) > 0.0
+                   for name, moles in inventory.items())
+
     def _step_decompositions(self, dt: float) -> Dict[str, float]:
         """按物理时间推进固相热分解，返回本帧统计。
 
-        一级 Arrhenius 速率；湿单元与干单元走不同产物。产物分四路：
+        一级 Arrhenius 速率；湿单元与干单元走不同产物。本格有燃料时，放氧型
+        固体氧化剂不在这里放氧——它的氧由燃料直接夺走（oxidizer_ledger 接触
+        还原），见 _oxygen_held_for_nearby_fuel。产物分四路：
           - 气体 → 单元气泡库存（干单元直接进顶空）；
           - 真实固相（Pyrolusite）→ 动力学库存；
           - 惰性残渣（K2MnO4）→ _residue_moles；
@@ -3188,12 +3212,20 @@ class CoupledSimulation:
                 spec = phase.decomposition_for(substance.key)
                 if spec is None:
                     continue
+                products = spec.wet if wet else spec.dry
+                if self._oxygen_held_for_nearby_fuel(
+                        phase_name, products, inventory):
+                    # 旁边就是燃料时，氧化剂的氧是被燃料直接夺走的（接触还原，
+                    # 走 oxidizer_ledger 的 1.25/1.5 口径），不会先热解成
+                    # KNO2/KCl + 游离 O2。让热解放氧抢在前面，等于把供氧量打
+                    # 回第一级的 0.5 口径、残渣记成 KNO2——这正是"火药反而吸
+                    # 氧"的一半来源（另一半是扣氧顺序）。
+                    continue
                 decomposed = phase.decomposed_moles(
                     spec, moles, temp_c, dt)
                 if decomposed <= 0.0:
                     continue
                 self._consume_solid(cell, phase_name, decomposed)
-                products = spec.wet if wet else spec.dry
                 for gas_name, ratio in products.gas:
                     self._add_gas_product(
                         cell, gas_name, decomposed * ratio, water_l[cell])
