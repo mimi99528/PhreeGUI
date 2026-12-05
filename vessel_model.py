@@ -105,6 +105,9 @@ class VesselModel:
         self.vapor_moles_total = 0.0
         self.vented_gas_moles = 0.0
         self.vented_vapor_moles = 0.0
+        # 开口容器按物种记的排气量（mol，名字去掉 "(g)"）。元素守恒审计把它
+        # 当作"离开烧杯"的输出；只记总量会让 C/N/S/Cl 的去向对不上账。
+        self.vented_gas_by_species: Dict[str, float] = {}
         self.last_pressure_bar = self.ambient_pressure_bar
         self.peak_pressure_bar = self.ambient_pressure_bar
         self.last_temperature_c = self.ambient_c
@@ -145,6 +148,9 @@ class VesselModel:
             if not self.is_open:
                 self.dry_gas_moles[name] = (
                     self.dry_gas_moles.get(name, 0.0) + amount)
+            else:
+                self.vented_gas_by_species[name] = (
+                    self.vented_gas_by_species.get(name, 0.0) + amount)
         if self.is_open:
             self.vented_gas_moles += total
         return 0.0 if self.is_open else total
@@ -254,6 +260,7 @@ class VesselModel:
         self.vapor_moles_total = 0.0
         self.vented_gas_moles = 0.0
         self.vented_vapor_moles = 0.0
+        self.vented_gas_by_species = {}
         self.last_pressure_bar = self.ambient_pressure_bar
         self.peak_pressure_bar = self.ambient_pressure_bar
         self.last_temperature_c = self.ambient_c
