@@ -49,7 +49,7 @@ QOpenGLWrapper  gui/opengl_widget.py   SimulationWorker   gui/simulation_worker.
 **环境纪律**（本机实测，别绕）：必须用项目 `.venv`（Git Bash 里的 `python` 是商店存根，会静默退出码 49）；`PYTHONIOENCODING=utf-8` 否则中文输出撞 GBK；跑 GUI 相关测试要 `QT_QPA_PLATFORM=offscreen`；**整机 GUI 验收（`test_reset_acceptance.py`）必须子进程隔离**——每个进程只能有一条 PhreeqcRM 初始化路径；不要把退出码敏感的命令管道给 `grep`，先重定向到文件再读。
 
 环境变量开关（都在 `modular_mesh_system/utils/config.py` 与 `coupled_simulation.py` 里读）：
-`PHREEGUI_PHYSICS_BACKEND`（默认 `taichi`，可换 `cpu`/SPlisHSPlasH）、`PHREEGUI_TAICHI_ARCH`（默认 `cuda`）、`PHREEGUI_LOG_LEVEL`（默认 `INFO`）。
+`PHREEGUI_PHYSICS_BACKEND`（默认 `taichi`，可换 `cpu`/SPlisHSPlasH）、`PHREEGUI_TAICHI_ARCH`（默认 `cuda`）、`PHREEGUI_LOG_LEVEL`（默认 `INFO`）、`PHREEGUI_CONSERVATION_AUDIT`（默认关；`1` = 每个收敛的化学步做一次元素守恒对账）、`PHREEGUI_CONSERVATION_AUDIT_RTOL`（对账相对容差，默认 `0.01`）。
 
 ---
 
@@ -76,6 +76,7 @@ QOpenGLWrapper  gui/opengl_widget.py   SimulationWorker   gui/simulation_worker.
 | `vessel_model.py` | 262 | 模型 | 开口/密封容器、0D 顶空压力、耐压与爆裂 |
 | `oxidizer_ledger.py` | 198 | 模型 | 固体氧化剂的化合氧账本（供多少、供完剩什么、按什么顺序被还原） |
 | `gas_combination.py` | 185 | 模型 | 气-气化合（H₂+Cl₂、NH₃+HCl 白烟） |
+| `conservation_audit.py` | 393 | 门禁/观察 | 元素守恒审计：基线 + 投放 − 排出 对比各库存实际量，只读不改状态，见 §6.6 |
 | `utils.py` | 262 | 化学接口 | 老一代独立 PhreeqcRM 脚本；耦合路径只用它的 `build_consecutive_mapping` |
 | `modular_mesh_system/` | — | 物理后端 | 两后端 + 渲染器 + 配置，见 §6.5 |
 | `scripts/verify.py` | 163 | 门禁 | 上面那三件套 |
@@ -224,6 +225,20 @@ YAML 顶层：`version`、`defaults`(2)、`gas_combinations`(2)、`substances`(*
 - `renderer/opengl_renderer.py::OpenGLRenderer`：`initialize(ctx)`、`update_mesh_data`、`update_particles`、`update_particle_colors`、`fill_new_particle_colors(n_old, n_new)`、`update_static_solids(positions, radii, flame_rgb, burning)`、`update_gas_bubbles(positions, radii)`、`reset_particles()`（重置场景用）、`convert_ph_to_color()`、`convert_concentration_to_color(values, log_scale)`、`render(width, height)`、`request_depth_exposure()`（鼠标反投影用）、`cleanup()`。GL 写入只发生在渲染线程，worker 传来的都是副本。
 - `utils/config.py::CONFIG`：单位换算 `METERS_PER_UNIT = 0.1`、`TIME_SCALE = sqrt(0.1)`、`DEFAULT_TIME_STEP = 0.005 × TIME_SCALE ≈ 1.581 ms`、`PARTICLE_RADIUS = 0.01`、`CONTAINER_SIZE = (0.8, 1.2, 0.8)`、相机默认值（`reset_camera_view()` 用它们，别硬写数字）。
 
+### 6.6 `conservation_audit.py` — 元素守恒审计
+
+**用途**：回答"整杯里的 Na/C/Cl… 有没有凭空多出来或消失"。`期望 = 基线 + Σ投放 − Σ排出`，`实际 = Σ 各库存`，差值就是漂移。只读，绝不改仿真状态；审计自身出错只记 error 日志，不打断 `step()`。
+
+**口径**：不审 H、O、Charge（水、蒸发、空气氧的交换没有逐元素边界账）。蔗糖/淀粉拟组分换回真实 C。水相量 = Σ活跃粒子 `浓度 × 每粒子水体积 × (1−蒸发比例)`，与 `_chem_cell_water_liters` 同口径，不依赖 SelectedOutput。库存分项：`aqueous / pending_solution / solid / residue / gas_bubbles / gas_film / liquid_fuel / headspace`（密封时）。
+
+**接入点**（`CoupledSimulation`）：
+- 账本 `conservation_ledger` 总是记：`place_solid` / `place_gas` / `seed_particle_chemistry` 记输入；开口容器排气按物种记在 `VesselModel.vented_gas_by_species`，对账时当输出。
+- 重新播种覆盖了已有溶质（燃料烧尽的粒子被洗回中性水）记成 `lost:reseed_overwrite`——等式照样成立，但报告里单独亮成"可疑去向"。
+- `initialize()` / `reset_state()` / `set_vessel()` 末尾 `rebaseline_conservation(reason)`：新容器自带新空气，账从这里重起。
+- `conservation_report(rel_tol=None)` 随时可调（纯读），`report.summary()` 是人读的表；开了 `PHREEGUI_CONSERVATION_AUDIT` 时结果进 `stats["conservation_audit"]`，同一组问题只 warning 一次。
+
+**加新库存/新边界时**：新的 Python 侧库存必须加进 `store_snapshot()`，新的"离开烧杯"路径必须记输出，否则审计会（正确地）报漂移。测试见 `test_conservation_audit.py`（真机两条标 `slow`，只要 PhreeqcRM，不要 taichi）。
+
 ---
 
 ## 7. 跨模块契约（这些最容易在重构时被无意打破）
@@ -299,7 +314,8 @@ YAML 顶层：`version`、`defaults`(2)、`gas_combinations`(2)、`substances`(*
 5. `chemical_warnings.log` 在项目根（已被 `.gitignore` 忽略），是耦合层的日志出口；删除需要用户授权。
 6. `.venv` 里的 PhreeqcRM 是**仓库外打过补丁的多线程构建**（仓库里没有安装记录，重装依赖会静默失效）；换回 PyPI 原版必须把 `DEFAULT_NTHREADS` 改回 1。
 7. `phreeqc.dat` 仍在仓库里（测试与历史用），运行时已统一到 `phreeqc_merged.dat`；`phreeqc_config.py` 里那句旧文案待改（裁决 6，任务 #37）。
-8. 拆分的下一步不是继续搬行数：主文件 1938 行里剩的是装配、槽、`UiState`、信号表和 `_capture/_restore` 成套读写。要再减必须先裁决"槽要不要跟着面板走"，那是协议改动，不在"纯移动"的许可范围内。后续顺序（裁决 7）：投放台账与移除（#38）→ 文档收口（#37）→ 撤销（#39，最后、按无限时间预算研究）。
+8. **溶解进液相的元素随浓度按比例丢失（守恒审计实测，未修）**：NaCl 在单元里约 0.12 mol/L 时 Na/Cl 少 0.2%，1.2 mol/L 少 1.9%，4.5 mol/L 少 7%；只在溶解期间增长、溶完即停。与 NaCl 溶液体积膨胀吻合，疑为 `GetConcentrations` 的 mol/L 以"每升溶液"计，而回写/注入按"单元水体积（porosity）"换算摩尔。`test_conservation_audit.py::test_concentrated_salt_dissolution_is_conserved` 以 `expectedFailure` 钉住它，修好后会变成 unexpected success。
+9. 拆分的下一步不是继续搬行数：主文件 1938 行里剩的是装配、槽、`UiState`、信号表和 `_capture/_restore` 成套读写。要再减必须先裁决"槽要不要跟着面板走"，那是协议改动，不在"纯移动"的许可范围内。后续顺序（裁决 7）：投放台账与移除（#38）→ 文档收口（#37）→ 撤销（#39，最后、按无限时间预算研究）。
 
 ---
 
