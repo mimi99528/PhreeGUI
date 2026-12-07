@@ -27,6 +27,7 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 import numpy as np
 import phreeqcrm
 import combustion
+import conservation_audit
 import fire
 import gas_combination
 import gas_transport
@@ -146,6 +147,21 @@ WATER_DENSITY_KG_M3: float = 1000.0
 DEFAULT_CHEM_DIFFUSION_M2_S: float = 1.0e-5
 # 显式扩散的稳定性上限：单次传递体积不得超过双方较小水体积的这个份额。
 _CHEM_DIFFUSION_MAX_FRACTION: float = 0.4
+
+
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return float(default)
+    value = float(raw)  # 写错就当场报错，不静默退回默认值（决策 D4）
+    if not math.isfinite(value) or value < 0.0:
+        raise ValueError(f"环境变量 {name}={raw!r} 不是非负有限数")
+    return value
+
 
 last_data = None
 
@@ -468,6 +484,17 @@ class CoupledSimulation:
         ]
         self._pending_phase_cells: set = set()
         self._pending_gas_cells: set = set()
+        # ── 元素守恒审计（只观察，不改状态；见 conservation_audit 模块头）──
+        # 账本总是记（投放/播种时各一次加法，开销可忽略），对账默认关闭：
+        # 设 PHREEGUI_CONSERVATION_AUDIT=1 后每个收敛的化学步对一次账，
+        # 结果进 stats["conservation_audit"]，有漂移时打一条 warning。
+        self.conservation_ledger = conservation_audit.ElementLedger()
+        self.conservation_audit_enabled: bool = _env_flag(
+            "PHREEGUI_CONSERVATION_AUDIT")
+        self.conservation_rel_tol: float = _env_float(
+            "PHREEGUI_CONSERVATION_AUDIT_RTOL",
+            conservation_audit.DEFAULT_REL_TOL)
+        self._conservation_last_flagged: frozenset = frozenset()
         self._equilibrium_phase_assignment = np.full(
             self.chem_field.n_cells, -1, dtype=np.int32)
         self._gas_phase_assignment = np.full(
@@ -640,6 +667,10 @@ class CoupledSimulation:
                 kinetics_params.density_kg_m3,
                 max(1, int(grain_counts.get(cell, 1))),
             )
+        self.conservation_ledger.add_input(
+            f"place_solid:{phase_name}",
+            conservation_audit.solid_phase_elements(phase_name, substance.key),
+            total)
         return total
 
     def place_gas(self, cell_gas_moles: Dict[int, Dict[str, float]]) -> float:
@@ -736,6 +767,9 @@ class CoupledSimulation:
                 raise ValueError(f"单元 {cell} 的气体库存累加溢出")
         for cell, components in normalized.items():
             self._gas_comp_moles[cell].update(updates[cell])
+            for name, moles in components.items():
+                self.conservation_ledger.add_input(
+                    "place_gas", conservation_audit.gas_elements(name), moles)
             if kinetic_by_cell[cell]:
                 self._gas_kinetic_cells.add(cell)
             else:
@@ -815,6 +849,8 @@ class CoupledSimulation:
         self.vessel = VesselModel(
             mode=mode, preset=preset, headspace_l=headspace_l)
         self.headspace_pressure_bar = self.vessel.last_pressure_bar
+        # 新容器自带一份新空气、排气计数归零：守恒账从这里重新起算。
+        self.rebaseline_conservation(f"切换容器 {mode}/{preset}")
         return self.vessel
 
     def set_combustion(
@@ -2257,6 +2293,7 @@ class CoupledSimulation:
                 "请补全 phreeqc_config 里的组分表。")
 
         self._ensure_solution_rows(int(ids.max()) + 1)
+        self._record_seed_in_ledger(ids, int(fluid_type), values, substance.name)
         self._particle_solutions[ids, :] = values
         self._particle_solution_ready[ids] = True
         # 液相燃料身份：新播种的粒子按流体类型登记；非燃料份额记 0。
@@ -2271,6 +2308,83 @@ class CoupledSimulation:
             "默认" if molarity is None else "%.6g" % float(molarity),
             ", ".join("%s=%.6g" % (n, v) for n, v in zip(self.comp_names, values)))
         return int(ids.size)
+
+    def _record_seed_in_ledger(self, ids: np.ndarray, fluid_type: int,
+                               values: np.ndarray, label: str) -> None:
+        """播种 = 往烧杯里倒液体：记输入；若覆盖了已有化学状态，记"可疑去向"。
+
+        燃料烧尽的粒子会被重新播种成中性水（_step_combustion），那一刻它原本
+        溶着的 Na/Cl/C 等整行被抹掉。这不是真实的边界通量，所以记成
+        ``lost:reseed_overwrite``：守恒等式照样成立，但报告里会单独亮出来。
+        """
+        ledger = self.conservation_ledger
+        unique_ids = np.unique(ids)
+        water_l = float(self.chem_field.particle_volume) * 1000.0
+        elements = [conservation_audit.component_elements(n)
+                    for n in self.comp_names]
+        ready = np.asarray(self._particle_solution_ready[unique_ids], dtype=bool)
+        old_ids = unique_ids[ready]
+        lost = conservation_audit.SUSPICIOUS_OUTPUT_PREFIX + "reseed_overwrite"
+        if old_ids.size:
+            old_moles = self._particle_solutions[old_ids].sum(axis=0) * water_l
+            for col, elems in enumerate(elements):
+                ledger.add_output(lost, elems, float(old_moles[col]))
+            old_types = self._fluid_type_by_id[old_ids]
+            old_fracs = self._liquid_fuel_fraction[old_ids]
+            volume_m3 = float(self.chem_field.particle_volume)
+            for type_int, spec in combustion.LIQUID_FUEL_BY_FLUID_TYPE.items():
+                # ≤1e-6 是 _step_combustion 判"烧尽"的同一阈值：那点余量是
+                # 烧尽的定义本身，不算漏账。
+                mask = (old_types == type_int) & (old_fracs > 1.0e-6)
+                if np.any(mask):
+                    ledger.add_output(
+                        lost + "_fuel",
+                        conservation_audit.liquid_fuel_elements(type_int),
+                        float(np.sum(old_fracs[mask]))
+                        * spec.moles_per_particle(volume_m3))
+        n = float(unique_ids.size)
+        for col, elems in enumerate(elements):
+            ledger.add_input(f"seed_liquid:{label}", elems,
+                             float(values[col]) * water_l * n)
+        spec = combustion.LIQUID_FUEL_BY_FLUID_TYPE.get(int(fluid_type))
+        if spec is not None:
+            ledger.add_input(
+                f"seed_liquid_fuel:{label}",
+                conservation_audit.liquid_fuel_elements(fluid_type),
+                spec.moles_per_particle(float(self.chem_field.particle_volume)) * n)
+
+    def rebaseline_conservation(self, reason: str) -> None:
+        """以当前库存为守恒审计的新起点（初始化/重置/换容器之后）。"""
+        stores = conservation_audit.store_snapshot(self)
+        self.conservation_ledger.set_baseline(
+            conservation_audit.total_elements(stores), reason)
+        self._conservation_last_flagged = frozenset()
+
+    def conservation_report(
+            self, rel_tol: Optional[float] = None,
+            abs_tol: float = conservation_audit.DEFAULT_ABS_TOL,
+    ) -> "conservation_audit.AuditReport":
+        """对一次账（纯读）。``report.summary()`` 是人读的表。"""
+        return conservation_audit.audit(
+            self, self.conservation_rel_tol if rel_tol is None else rel_tol,
+            abs_tol)
+
+    def _run_conservation_audit(self, stats: Dict) -> None:
+        """化学步收敛后对账；审计自身出错只记日志，绝不打断仿真。"""
+        try:
+            report = self.conservation_report()
+        except Exception as exc:  # 审计是观察者，不能让它把仿真弄挂
+            _chem_logger.error("Frame %d: 元素守恒审计自身出错: %s",
+                               self.frame_count, exc)
+            return
+        stats["conservation_audit"] = report.to_dict()
+        flagged = (frozenset(r.element for r in report.failing)
+                   | frozenset(report.suspicious))
+        # 同一组问题只报一次，变化了再报，免得每个化学步刷屏。
+        if flagged and flagged != self._conservation_last_flagged:
+            _chem_logger.warning("Frame %d: 元素守恒审计发现问题\n%s",
+                                 self.frame_count, report.summary())
+        self._conservation_last_flagged = flagged
 
     def _other_comp_indices(self) -> List[int]:
         """按组分名（不是列号）挑出"次要组分"列下标。
@@ -2460,6 +2574,7 @@ class CoupledSimulation:
         # 永远为假 → 背景永远是 None → 首个化学步走手写死值的兜底分支。
         _chem_logger.info("初始化化学平衡场与粒子化学状态...")
         self._initialize_particle_chemistry()
+        self.rebaseline_conservation("initialize")
 
         _chem_logger.info("化学系统初始化完毕")
 
@@ -2602,6 +2717,7 @@ class CoupledSimulation:
         self._gas_film_seeded = False
 
         self.failure_reason = None
+        self.rebaseline_conservation("reset_state")
         _chem_logger.info(
             "耦合系统已重置：0 粒子、%d 单元全部回到中性水背景（纯水单元 %d），"
             "组分 %d 个与相块号段按 D7 保留",
@@ -5004,6 +5120,8 @@ class CoupledSimulation:
                             self._last_phase_transition_stats.get(key, 0.0))
 
                     _chem_logger.info(f"Frame {self.frame_count}: 化学步执行完成")
+                    if self.conservation_audit_enabled:
+                        self._run_conservation_audit(stats)
                 
             except Exception as e:
                 _chem_logger.error(f"化学步执行失败 (Frame {self.frame_count}): {e}")
